@@ -1,5 +1,5 @@
 <!doctype html>
-<!-- ver:20261227192022 -->
+<!-- ver:20261227211208 -->
 <html lang="ko">
 <head>
 <meta charset="utf-8">
@@ -49,8 +49,8 @@
   <div class="plot" id="plot-1"></div>
 </div></div>
 <script>
-const PERIODS = ["2023", "2024", "2025", "2026.3Q누적"];
-const CARDS = [{"title": "전사 매출 (억원)", "tabs": [{"label": "Rev", "values": [2589354.9, 3008709.0, 3336059.4, 5006261.2], "unit": "억원", "color": "#e07a5f"}]}, {"title": "전사 영업이익 (억원 / %)", "tabs": [{"label": "OP", "values": [65669.8, 327259.6, 436010.5, 2541656.9], "unit": "억원", "color": "#f2cc8f"}, {"label": "OPM", "values": [2.5, 10.9, 13.1, 50.8], "unit": "%", "color": "#81b29a"}]}];
+const PERIODS = ["2022", "2023", "2024", "2025", "2026.3Q누적"];
+const CARDS = [{"title": "전사 매출 (억원)", "tabs": [{"label": "Rev", "values": [3022313.6, 2589354.9, 3008709.0, 3336059.4, 5006261.2], "unit": "억원", "color": "#e07a5f"}]}, {"title": "전사 영업이익 (억원 / %)", "tabs": [{"label": "OP", "values": [433766.3, 65669.8, 327259.6, 436010.5, 2541656.9], "unit": "억원", "color": "#f2cc8f"}, {"label": "OPM", "values": [14.4, 2.5, 10.9, 13.1, 50.8], "unit": "%", "color": "#81b29a"}]}];
 const X_IDX = PERIODS.map((_, i) => i);
 
 function hexToRgba(hex, alpha) {
