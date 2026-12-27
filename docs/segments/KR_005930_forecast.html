@@ -1,5 +1,5 @@
 <!doctype html>
-<!-- ver:20261227220907 -->
+<!-- ver:20261227223722 -->
 <html lang="ko">
 <head>
 <meta charset="utf-8">
@@ -194,7 +194,6 @@
     </div>
   </div>
 
-  <!-- 컨센서스 모드 전용 표 -->
   <div class="tbl-wrap" id="panel-consensus">
     <div class="tbl-note">
       <span id="cons-src-badge">출처: 네이버 증권 컨센서스</span>
@@ -206,7 +205,6 @@
     </table>
   </div>
 
-  <!-- 커스텀 모드 전용 컨트롤 + 사업부 입력표 -->
   <div class="ctrl-bar hidden" id="panel-custom-ctrl">
     <div class="ctrl-item">
       <label>평가방식</label>
@@ -249,7 +247,7 @@
 </div>
 
 <script>
-const CFG = {"storage_key": "eq_fc_v2_KR_005930_2025", "company": "삼성전자", "market": "KR", "ticker": "005930", "currency": "KRW", "unit": "조원", "unit_mult": 1000000000000.0, "price": 183700, "shares_m": 5709.56, "latest_bps": 74316.33, "base_yr": "2025", "hist_years": ["2020", "2021", "2022", "2023", "2024", "2025"], "hist_rev": [236.81, 279.6, 302.23, 258.94, 300.87, 333.61], "hist_op": [35.99, 51.63, 43.38, 6.57, 32.73, 43.6], "hist_opm": [15.2, 18.5, 14.4, 2.5, 10.9, 13.1], "hist_eps": [null, 6873.35, 9585.69, 2534.94, 5888.61, 7752.08], "hist_bps": [null, 51884.54, 60457.61, 61867.12, 68602.11, 74316.33], "est_years": ["2026E", "2027E", "2028E"], "consensus": {"source": "네이버 증권 컨센서스 (NaverMobile)", "tp": 460000.0, "recomm_mean": 4.0, "rev": [718.5, null, null], "op": [380.64, null, null], "opm": [53.0, null, null], "eps": [45205.0, 75226.0, null], "bps": [106923.0, null, null], "per": [4.06, 2.44, null], "pbr": [1.72, null, null]}, "default_val_mode": "Fwd PER", "default_mult": 10.2, "default_tax_pct": 22.0, "default_elim_pct": -8.3, "segments": [{"name": "DX 부문", "base_rev": 187.97, "g": [8.3, 6.2, 4.3], "opm": [0.9, 0.9, 0.9]}, {"name": "DS 부문", "base_rev": 130.13, "g": [250.0, 30.0, 18.0], "opm": [70.0, 70.0, 70.0]}, {"name": "SDC", "base_rev": 29.84, "g": [-0.9, -0.7, -0.5], "opm": [5.6, 5.6, 5.6]}, {"name": "Harman", "base_rev": 15.78, "g": [7.5, 5.6, 3.9], "opm": [9.8, 9.8, 9.8]}]};
+const CFG = {"storage_key": "eq_fc_v2_KR_005930_2025", "company": "삼성전자", "market": "KR", "ticker": "005930", "currency": "KRW", "unit": "조원", "unit_mult": 1000000000000.0, "price": 183700, "shares_m": 5709.56, "latest_bps": 74316.33, "base_yr": "2025", "hist_years": ["2020", "2021", "2022", "2023", "2024", "2025"], "hist_rev": [236.81, 279.6, 302.23, 258.94, 300.87, 333.61], "hist_op": [20.52, 51.63, 43.38, 6.57, 32.73, 43.6], "hist_opm": [8.7, 18.5, 14.4, 2.5, 10.9, 13.1], "hist_eps": [null, 6873.35, 9585.69, 2534.94, 5888.61, 7752.08], "hist_bps": [null, 51884.54, 60457.61, 61867.12, 68602.11, 74316.33], "est_years": ["2026E", "2027E", "2028E"], "consensus": {"source": "네이버 증권 컨센서스 (NaverMobile)", "tp": 460000.0, "recomm_mean": 4.0, "rev": [718.5, null, null], "op": [380.64, null, null], "opm": [53.0, null, null], "eps": [45205.0, 75226.0, null], "bps": [106923.0, null, null], "per": [4.06, 2.44, null], "pbr": [1.72, null, null]}, "default_val_mode": "Fwd PER", "default_mult": 10.2, "default_tax_pct": 22.0, "default_elim_pct": -8.3, "segments": [{"name": "DX 부문", "base_rev": 187.97, "g": [8.3, 6.2, 4.3], "opm": [0.9, 0.9, 0.9]}, {"name": "DS 부문", "base_rev": 130.13, "g": [250.0, 30.0, 18.0], "opm": [70.0, 70.0, 70.0]}, {"name": "SDC", "base_rev": 29.84, "g": [-0.9, -0.7, -0.5], "opm": [5.6, 5.6, 5.6]}, {"name": "Harman", "base_rev": 15.78, "g": [7.5, 5.6, 3.9], "opm": [9.8, 9.8, 9.8]}]};
 const CONS = CFG.consensus;
 let rightTab = 0;
 let lastCalc = null;
@@ -344,7 +342,6 @@ function renderStaticHeadersAndTables() {
   document.getElementById("opt-fy2").textContent = `FY2 (${y2})`;
   document.getElementById("cons-src-badge").innerHTML = `출처: <b class="mint">${CONS.source}</b>` + (CONS.recomm_mean ? ` · 투자의견 ${CONS.recomm_mean.toFixed(2)}/5.0` : "");
 
-  // 1) 컨센서스 전용 표
   const baseRev = CFG.hist_rev[CFG.hist_rev.length - 1];
   const baseOp = CFG.hist_op[CFG.hist_op.length - 1];
   const baseOpm = CFG.hist_opm[CFG.hist_opm.length - 1];
@@ -383,7 +380,6 @@ function renderStaticHeadersAndTables() {
     </tr>
   `).join("");
 
-  // 2) 커스텀 전용 표
   document.getElementById("cust-tbl-head").innerHTML = `
     <th>사업부문</th>
     <th>${CFG.base_yr}A 매출</th>
@@ -565,7 +561,6 @@ function updateUI() {
   const [y1, y2] = CFG.est_years;
   const histLastRev = CFG.hist_rev[CFG.hist_rev.length - 1];
 
-  // 커스텀 표 셀 업데이트
   c.segProj.forEach((sp, si) => {
     document.getElementById(`c-r0-${si}`).textContent = fmtMoney(sp.revs[0]);
     document.getElementById(`c-o0-${si}`).textContent = fmtMoney(sp.ops[0]);
@@ -583,7 +578,6 @@ function updateUI() {
   document.getElementById("tot-r1").textContent = fmtMoney(c.estRev[1]);
   document.getElementById("tot-o1").textContent = fmtMoney(c.estOp[1]);
 
-  // 모드별 KPI 4칸 업데이트
   if (STATE.activeMode === 'consensus') {
     const consUp = (CONS.tp && CFG.price > 0) ? ((CONS.tp - CFG.price) / CFG.price) * 100.0 : null;
     const consTpPer = (CONS.tp && CONS.eps[0] > 0) ? CONS.tp / CONS.eps[0] : null;
@@ -652,7 +646,6 @@ function renderCharts() {
   const xEst = [nHist - 1, ...CFG.est_years.map((_, i) => nHist + i)];
   const xAll = allLabels.map((_, i) => i);
 
-  // 1) 매출 차트
   const yRevHist = CFG.hist_rev;
   const yRevCons = [yRevHist[nHist - 1], ...CONS.rev];
   const yRevCust = [yRevHist[nHist - 1], ...c.estRev];
@@ -714,7 +707,6 @@ function renderCharts() {
     showlegend: false
   }, { displayModeBar: false, responsive: true });
 
-  // 2) 수익성 & EPS 차트
   let yH, yCons, yCust, unitSfx = '', fmtFn = fmtMoney, colH = '#f2cc8f';
   if (rightTab === 0) {
     yH = CFG.hist_op; yCons = [yH[nHist - 1], ...CONS.op]; yCust = [yH[nHist - 1], ...c.estOp];

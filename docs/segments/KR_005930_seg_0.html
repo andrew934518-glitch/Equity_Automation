@@ -1,5 +1,5 @@
 <!doctype html>
-<!-- ver:20261227220907 -->
+<!-- ver:20261227223722 -->
 <html lang="ko">
 <head>
 <meta charset="utf-8">
@@ -58,11 +58,22 @@
   </div>
   <div class="plot" id="plot-0"></div>
 </div>
-  
+  <div class="sub-wrap">
+  <div class="sub-hdr">└ 하위 세부 사업부문</div>
+  <div class="sub-grid" style="grid-template-columns: repeat(1, minmax(0, 1fr));">
+    <div class="card child-card">
+  <div class="hdr">
+    <div class="title-wrap"><span class="title">스마트폰 등 (조원)</span></div>
+    <div class="tabs"><button class="tab-btn active" data-card="1" data-tab="0" onclick="renderCardPlot(1,0)">Rev</button><button class="tab-btn" data-card="1" data-tab="1" onclick="renderCardPlot(1,1)">비중</button></div>
+  </div>
+  <div class="plot" id="plot-1"></div>
+</div>
+  </div>
+</div>
 </div>
 <script>
 const PERIODS = ["2020", "2021", "2022", "2023", "2024", "2025", "2026.3Q누적"];
-const CARDS = [{"title": "DX 부문 (조원)", "tabs": [{"label": "Rev", "values": [155.55, 170.42, 178.35, 169.99, 174.89, 187.97, 152.73], "unit": "조원", "color": "#e07a5f"}, {"label": "비중", "values": [65.7, 61.0, 59.0, 65.7, 58.1, 56.3, 30.5], "unit": "%", "color": "#94a3b8"}, {"label": "OP", "values": [15.0, 17.3, 9.7, 14.38, 12.44, 12.85, 1.32], "unit": "조원", "color": "#f2cc8f"}, {"label": "OPM", "values": [9.6, 10.2, 5.4, 8.5, 7.1, 6.8, 0.9], "unit": "%", "color": "#81b29a"}]}];
+const CARDS = [{"title": "DX 부문 (조원)", "tabs": [{"label": "Rev", "values": [null, 109.25, 182.49, 169.99, 174.89, 187.97, 152.73], "unit": "조원", "color": "#e07a5f"}, {"label": "비중", "values": [null, 39.1, 60.4, 65.7, 58.1, 56.3, 30.5], "unit": "%", "color": "#94a3b8"}, {"label": "OP", "values": [null, 13.65, 12.75, 14.38, 12.44, 12.85, 1.32], "unit": "조원", "color": "#f2cc8f"}, {"label": "OPM", "values": [null, 12.5, 7.0, 8.5, 7.1, 6.8, 0.9], "unit": "%", "color": "#81b29a"}]}, {"title": "스마트폰 등 (조원)", "tabs": [{"label": "Rev", "values": [null, 104.68, 115.43, 108.63, 114.42, 126.47, 107.08], "unit": "조원", "color": "#f2cc8f"}, {"label": "비중", "values": [null, 37.4, 38.2, 42.0, 38.0, 37.9, 21.4], "unit": "%", "color": "#94a3b8"}]}];
 const X_IDX = PERIODS.map((_, i) => i);
 
 function hexToRgba(hex, alpha) {
