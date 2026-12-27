@@ -233,6 +233,33 @@ def parse_amount(val: str | None) -> float | None:
         return None
 
 
+def safe_float(val) -> float | None:
+    if val is None:
+        return None
+    try:
+        f = float(val)
+        if np.isnan(f) or np.isinf(f):
+            return None
+        return f
+    except (TypeError, ValueError):
+        return None
+
+
+def extract_df_cell(df: pd.DataFrame | None, row_key: str, col_key: str) -> float | None:
+    if df is None or not isinstance(df, pd.DataFrame) or df.empty:
+        return None
+    try:
+        idx_map = {str(i).strip().lower(): i for i in df.index}
+        col_map = {str(c).strip().lower(): c for c in df.columns}
+        rk = idx_map.get(row_key.lower())
+        ck = col_map.get(col_key.lower())
+        if rk is None or ck is None:
+            return None
+        return safe_float(df.loc[rk, ck])
+    except Exception:
+        return None
+
+
 def fetch_dart_single_report(corp_code: str, year: int, reprt_code: str) -> dict | None:
     for fs_div in ("CFS", "OFS"):
         url = "https://opendart.fss.or.kr/api/fnlttSinglAcntAll.json"
@@ -743,18 +770,64 @@ def to_yf_symbol(market: str, exchange: str, ticker: str) -> str:
     return ticker.upper().replace(".", "-")
 
 
-def fetch_market_and_history(symbol: str) -> dict:
+def sanitize_ratio(val: float | None, max_val: float = 500.0) -> float | None:
+    if val is None or val <= 0 or val > max_val or np.isnan(val) or np.isinf(val):
+        return None
+    return round(float(val), 2)
+
+
+def fetch_forward_consensus(ticker_obj: yf.Ticker, info: dict, price: float | None, currency: str) -> dict:
+    cons_eps_fy1 = None
+    cons_eps_fy2 = None
+    cons_rev_growth = None
+    cons_tp = safe_float(info.get("targetMeanPrice"))
+    yf_fwd_eps = safe_float(info.get("forwardEps"))
+    yf_fwd_pe = safe_float(info.get("forwardPE"))
+
+    try:
+        ee = ticker_obj.earnings_estimate
+        cons_eps_fy1 = extract_df_cell(ee, "0y", "avg")
+        cons_eps_fy2 = extract_df_cell(ee, "+1y", "avg")
+    except Exception:
+        pass
+
+    try:
+        re_df = ticker_obj.revenue_estimate
+        cons_rev_growth = extract_df_cell(re_df, "0y", "growth")
+    except Exception:
+        pass
+
+    if cons_eps_fy1 is None:
+        cons_eps_fy1 = yf_fwd_eps
+
+    if price and cons_eps_fy1 and cons_eps_fy1 > 0:
+        fwd_per = sanitize_ratio(price / cons_eps_fy1, 500.0)
+    else:
+        fwd_per = sanitize_ratio(yf_fwd_pe, 500.0)
+
+    ndigits = 0 if currency == "KRW" else 2
+    return {
+        "cons_eps_fy1": round(cons_eps_fy1, ndigits) if cons_eps_fy1 is not None else None,
+        "cons_eps_fy2": round(cons_eps_fy2, ndigits) if cons_eps_fy2 is not None else None,
+        "fwd_per": fwd_per,
+        "cons_rev_growth": round(cons_rev_growth, 4) if cons_rev_growth is not None else None,
+        "cons_tp": round(cons_tp, ndigits) if cons_tp is not None else None,
+    }
+
+
+def fetch_market_and_history(symbol: str, currency: str) -> dict:
     t = yf.Ticker(symbol)
+    info = {}
     price = mcap = shares = yf_pe = yf_pb = yf_opm = yf_roe = None
     try:
         info = t.info or {}
-        price = info.get("currentPrice") or info.get("regularMarketPrice") or info.get("previousClose")
-        mcap = info.get("marketCap")
-        shares = info.get("sharesOutstanding")
-        yf_pe = info.get("trailingPE")
-        yf_pb = info.get("priceToBook")
-        yf_opm = info.get("operatingMargins")
-        yf_roe = info.get("returnOnEquity")
+        price = safe_float(info.get("currentPrice") or info.get("regularMarketPrice") or info.get("previousClose"))
+        mcap = safe_float(info.get("marketCap"))
+        shares = safe_float(info.get("sharesOutstanding"))
+        yf_pe = safe_float(info.get("trailingPE"))
+        yf_pb = safe_float(info.get("priceToBook"))
+        yf_opm = safe_float(info.get("operatingMargins"))
+        yf_roe = safe_float(info.get("returnOnEquity"))
     except Exception:
         pass
 
@@ -769,22 +842,19 @@ def fetch_market_and_history(symbol: str) -> dict:
     if shares is None and price and mcap and price > 0:
         shares = mcap / price
 
+    consensus = fetch_forward_consensus(t, info, price, currency)
+
     return {
-        "price": float(price) if price is not None else None,
-        "market_cap": float(mcap) if mcap is not None else None,
-        "shares": float(shares) if shares is not None else None,
-        "yf_pe": float(yf_pe) if yf_pe is not None else None,
-        "yf_pb": float(yf_pb) if yf_pb is not None else None,
-        "yf_opm": float(yf_opm) if yf_opm is not None else None,
-        "yf_roe": float(yf_roe) if yf_roe is not None else None,
+        "price": price,
+        "market_cap": mcap,
+        "shares": shares,
+        "yf_pe": yf_pe,
+        "yf_pb": yf_pb,
+        "yf_opm": yf_opm,
+        "yf_roe": yf_roe,
         "hist": hist,
+        **consensus,
     }
-
-
-def sanitize_ratio(val: float | None, max_val: float = 500.0) -> float | None:
-    if val is None or val <= 0 or val > max_val or np.isnan(val) or np.isinf(val):
-        return None
-    return round(float(val), 2)
 
 
 def compute_clean_bands(
@@ -1274,6 +1344,8 @@ def main() -> None:
     pages_base_url = get_pages_base_url()
     gemini_model = resolve_gemini_model()
 
+    # 기존 자동화 속성 + Forward 컨센서스 속성 + 수동 추정 입력 속성 자동 보장
+    # (수동 입력 속성은 스키마 생성만 수행하며, sync 시 기존 값을 절대 덮어쓰지 않음)
     ensure_db_properties(
         comp_db_id,
         {
@@ -1283,6 +1355,37 @@ def main() -> None:
             "OP_YoY": {"number": {"format": "percent"}},
             "Debt_Ratio": {"number": {"format": "percent"}},
             "Chart_URL": {"url": {}},
+            # Forward 컨센서스 자동 적재 구역
+            "Cons_EPS_FY1": {"number": {"format": "number"}},
+            "Cons_EPS_FY2": {"number": {"format": "number"}},
+            "Fwd_PER": {"number": {"format": "number"}},
+            "Cons_Rev_Growth": {"number": {"format": "percent"}},
+            "Cons_TP": {"number": {"format": "number"}},
+            # 본인 추정 및 의사결정 수동 입력 구역 (덮어쓰기 제외)
+            "Stage": {
+                "select": {
+                    "options": [
+                        {"name": "Watchlist", "color": "gray"},
+                        {"name": "Research", "color": "blue"},
+                        {"name": "Ready", "color": "yellow"},
+                        {"name": "Holding", "color": "green"},
+                        {"name": "Pass", "color": "red"},
+                    ]
+                }
+            },
+            "Val_Method": {
+                "select": {
+                    "options": [
+                        {"name": "Fwd PER", "color": "blue"},
+                        {"name": "Fwd PBR", "color": "purple"},
+                        {"name": "Manual TP", "color": "orange"},
+                    ]
+                }
+            },
+            "My_EPS_FY1": {"number": {"format": "number"}},
+            "My_BPS_FY1": {"number": {"format": "number"}},
+            "Target_Multiple": {"number": {"format": "number"}},
+            "Manual_TP": {"number": {"format": "number"}},
         },
     )
 
@@ -1405,7 +1508,7 @@ def main() -> None:
                     filing_id = sec_map.get(ticker.upper(), "")
 
             yf_symbol = to_yf_symbol(market, exchange, ticker)
-            mkt = fetch_market_and_history(yf_symbol)
+            mkt = fetch_market_and_history(yf_symbol, currency)
             price = mkt["price"]
             mcap_local = mkt["market_cap"]
             if price is None:
@@ -1581,6 +1684,7 @@ def main() -> None:
 
             price_val = round(price, 0) if currency == "KRW" else round(price, 2)
 
+            # 자동화 구역만 갱신 (Stage, Val_Method, My_EPS_FY1, My_BPS_FY1, Target_Multiple, Manual_TP 보호)
             comp_update = {
                 "Price": {"number": price_val},
                 "Market_Cap_USD_B": {"number": mcap_usd_b},
@@ -1591,6 +1695,11 @@ def main() -> None:
                 "Rev_YoY": {"number": rev_yoy},
                 "OP_YoY": {"number": op_yoy},
                 "Debt_Ratio": {"number": debt_ratio},
+                "Cons_EPS_FY1": {"number": mkt["cons_eps_fy1"]},
+                "Cons_EPS_FY2": {"number": mkt["cons_eps_fy2"]},
+                "Fwd_PER": {"number": mkt["fwd_per"]},
+                "Cons_Rev_Growth": {"number": mkt["cons_rev_growth"]},
+                "Cons_TP": {"number": mkt["cons_tp"]},
                 "Last_Updated": {"date": {"start": today_kst}},
                 "Sync_Status": {"select": {"name": "OK"}},
             }
@@ -1605,7 +1714,8 @@ def main() -> None:
                 {"properties": comp_update},
             )
             print(
-                f"[OK] {name} | Annual={len(annual_5y)} | Quarterly={len(quarterly_20q)} | PER={per} | PBR={pbr} | ROE={roe}"
+                f"[OK] {name} | Annual={len(annual_5y)} | Quarterly={len(quarterly_20q)} "
+                f"| PER={per} | FwdPER={mkt['fwd_per']} | ConsEPS={mkt['cons_eps_fy1']} | ConsTP={mkt['cons_tp']}"
             )
             time.sleep(0.35)
 
