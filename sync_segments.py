@@ -1,4 +1,5 @@
 import argparse
+import hashlib
 import html as html_lib
 import io
 import json
@@ -43,9 +44,34 @@ BROWSER_HEADERS = {
 KST = timezone(timedelta(hours=9))
 SEG_DIR = Path("docs/segments")
 SEG_DIR.mkdir(parents=True, exist_ok=True)
+MODELS_DIR = Path("docs/models")
 
 MARKER_START = "[AUTO_SEG_START]"
 MARKER_END = "[AUTO_SEG_END]"
+
+# 종목·사업부별 정밀 인터랙티브 모델 레지스트리 (docs/models/ 기준)
+# 여기에 없는 docs/models/{Market}_{Ticker}_*_deepdive.html 파일도 자동 탐색됩니다.
+DEEPDIVE_MODELS: dict[str, list[dict]] = {
+    "KR_005930": [
+        {
+            "file": "KR_005930_ds_deepdive.html",
+            "segment_keywords": ["ds", "디바이스솔루션", "디바이스 솔루션", "반도체", "device solutions"],
+            "title": "🔬 DS 4대 엔진 분기 정밀 모델 (HBM · DRAM · NAND · Foundry)",
+            "note": "자동 갱신([AUTO_SEG_START/END]) 실행 시에도 DS 부문 아래에 자동 유지됩니다. 입력값은 브라우저(localStorage)에 보존되며, 파일 업데이트 시 최신 버전으로 자동 갱신됩니다.",
+            "fallback_ver": "2",
+        }
+    ],
+    # 향후 추가 예시:
+    # "US_NVDA": [
+    #     {
+    #         "file": "US_NVDA_dc_deepdive.html",
+    #         "segment_keywords": ["compute", "data center", "데이터센터"],
+    #         "title": "🔬 Data Center 정밀 모델 (Compute · Networking · CoWoS)",
+    #         "note": "자동 갱신 시에도 Compute & Networking 부문 아래에 자동 유지됩니다.",
+    #         "fallback_ver": "1",
+    #     }
+    # ],
+}
 
 
 def clean_notion_id(raw_id: str) -> str:
@@ -61,6 +87,71 @@ def get_pages_base_url() -> str:
         owner, repo = GITHUB_REPO.split("/", 1)
         return f"https://{owner}.github.io/{repo}"
     raise RuntimeError("GITHUB_REPOSITORY env var is required for GitHub Pages URLs.")
+
+
+def resolve_deepdive_url(file_name: str, pages_base: str, fallback_ver: str = "1") -> str | None:
+    local_path = MODELS_DIR / file_name
+    base_url = f"{pages_base}/models/{file_name}"
+    if local_path.exists() and local_path.is_file():
+        ver = hashlib.sha256(local_path.read_bytes()).hexdigest()[:10]
+        print(f"  -> [DEEPDIVE] Found local {local_path} (v={ver})")
+        return f"{base_url}?v={ver}"
+
+    probe_url = f"{base_url}?v={fallback_ver}"
+    try:
+        r = requests.head(probe_url, timeout=8, allow_redirects=True)
+        if r.status_code == 200:
+            print(f"  -> [DEEPDIVE] Local missing, keeping live URL: {probe_url}")
+            return probe_url
+    except requests.exceptions.RequestException:
+        pass
+    print(f"  -> [DEEPDIVE SKIP] Not found locally or live: {file_name}")
+    return None
+
+
+def get_company_deepdive_specs(prefix: str, pages_base: str) -> list[dict]:
+    specs: list[dict] = []
+    registered_files: set[str] = set()
+    for cfg in DEEPDIVE_MODELS.get(prefix, []):
+        fname = cfg["file"]
+        registered_files.add(fname)
+        url = resolve_deepdive_url(fname, pages_base, str(cfg.get("fallback_ver", "1")))
+        if url:
+            specs.append({**cfg, "url": url})
+
+    if MODELS_DIR.exists():
+        for path in sorted(MODELS_DIR.glob(f"{prefix}_*_deepdive.html")):
+            if path.name in registered_files:
+                continue
+            mid = path.stem[len(prefix) + 1 : -len("_deepdive")].strip("_")
+            url = resolve_deepdive_url(path.name, pages_base)
+            if url:
+                specs.append({
+                    "file": path.name,
+                    "segment_keywords": [mid.lower()] if mid else [],
+                    "title": f"🔬 {mid.upper() or 'CORE'} 정밀 분석 모델",
+                    "note": "docs/models/ 자동 감지 정밀 모델 (자동 갱신 시에도 유지됩니다).",
+                    "url": url,
+                })
+    return specs
+
+
+def segment_matches_keywords(seg_name: str, keywords: list[str]) -> bool:
+    if not keywords:
+        return False
+    low = str(seg_name or "").lower()
+    compact = re.sub(r"\s+", "", low)
+    for kw in keywords:
+        k = str(kw or "").strip().lower()
+        if not k:
+            continue
+        if re.fullmatch(r"[a-z]{1,4}", k):
+            if re.search(rf"(?<![a-z]){re.escape(k)}(?![a-z])", low):
+                return True
+        else:
+            if k in low or re.sub(r"\s+", "", k) in compact:
+                return True
+    return False
 
 
 def notion_request(method: str, url: str, json_body: dict | None = None) -> dict:
@@ -2946,7 +3037,7 @@ def render_forecast_html(payload: dict, out_path: Path, ts_ver: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 4. 노션 블록 조립 (핵심 3줄 동인 요약 + 펼침형 동인 상세 토글 포함)
+# 4. 노션 블록 조립 (핵심 3줄 동인 요약 + 토글 + 정밀 모델 자동 유지)
 # ---------------------------------------------------------------------------
 def b_heading(level: int, text: str) -> dict:
     key = f"heading_{level}"
@@ -3101,32 +3192,49 @@ def replace_auto_segment_section(
     start_idx = next((i for i, b in enumerate(children) if MARKER_START in block_plain_text(b)), None)
     end_idx = next((i for i, b in enumerate(children) if MARKER_END in block_plain_text(b)), None)
 
+    has_trailing_manual = (
+        start_idx is not None
+        and end_idx is not None
+        and end_idx >= start_idx
+        and end_idx < len(children) - 1
+    )
+    after_id = children[start_idx - 1]["id"] if (has_trailing_manual and start_idx > 0) else None
+
     if start_idx is not None and end_idx is not None and end_idx >= start_idx:
         for b in children[start_idx : end_idx + 1]:
             notion_request("DELETE", f"https://api.notion.com/v1/blocks/{b['id']}")
             time.sleep(0.15)
 
     for i in range(0, len(main_blocks), 60):
-        notion_request(
+        payload: dict = {"children": main_blocks[i : i + 60]}
+        if after_id:
+            payload["after"] = after_id
+        res_patch = notion_request(
             "PATCH",
             f"https://api.notion.com/v1/blocks/{page_id}/children",
-            {"children": main_blocks[i : i + 60]},
+            payload,
         )
+        if after_id and res_patch.get("results"):
+            after_id = res_patch["results"][-1]["id"]
         time.sleep(0.25)
+
+    tail_payload: dict = {
+        "children": [
+            {
+                "object": "block",
+                "type": "toggle",
+                "toggle": {"rich_text": [{"type": "text", "text": {"content": toggle_title[:1800]}}]},
+            },
+            end_marker_block,
+        ]
+    }
+    if after_id:
+        tail_payload["after"] = after_id
 
     tail_res = notion_request(
         "PATCH",
         f"https://api.notion.com/v1/blocks/{page_id}/children",
-        {
-            "children": [
-                {
-                    "object": "block",
-                    "type": "toggle",
-                    "toggle": {"rich_text": [{"type": "text", "text": {"content": toggle_title[:1800]}}]},
-                },
-                end_marker_block,
-            ]
-        },
+        tail_payload,
     )
     toggle_id = tail_res["results"][0]["id"]
     notion_request(
@@ -3180,6 +3288,8 @@ def build_company_artifacts(
     palette = ["#e07a5f", "#81b29a", "#f2cc8f", "#60a5fa", "#c084fc", "#f472b6"]
 
     probe_urls: list[str] = []
+    deepdive_specs = get_company_deepdive_specs(prefix, pages_base)
+    used_dd_indices: set[int] = set()
 
     op_tabs = [{"label": "OP", "values": data["total"]["op"], "unit": unit, "color": "#f2cc8f"}]
     if any(v is not None for v in data["total"]["opm"]):
@@ -3281,6 +3391,28 @@ def build_company_artifacts(
             for t in (sub.get("bullets") or [])[:3]:
                 blocks.append(b_bullet(t))
 
+        # 해당 사업부 전용 정밀 모델(예: 삼성전자 DS 4대 엔진 모델) 자동 삽입·유지
+        for dd_idx, dd in enumerate(deepdive_specs):
+            if dd_idx not in used_dd_indices and segment_matches_keywords(seg["name"], dd.get("segment_keywords", [])):
+                used_dd_indices.add(dd_idx)
+                blocks.append(b_para(dd["title"], bold=True))
+                if dd.get("note"):
+                    blocks.append(b_para(dd["note"], color="gray", italic=True))
+                blocks.append(b_embed(dd["url"]))
+                print(f"  -> [DEEPDIVE ATTACHED] {dd['file']} under segment '{seg['name']}'")
+
+    # 사업부명 변경 등으로 매칭되지 않은 정밀 모델도 유실 방지용으로 전사 추정 위에 자동 배치
+    leftover_dds = [dd for i, dd in enumerate(deepdive_specs) if i not in used_dd_indices]
+    if leftover_dds:
+        blocks.append(b_divider())
+        blocks.append(b_heading(2, "• 핵심 사업부 정밀 모델"))
+        for dd in leftover_dds:
+            blocks.append(b_para(dd["title"], bold=True))
+            if dd.get("note"):
+                blocks.append(b_para(dd["note"], color="gray", italic=True))
+            blocks.append(b_embed(dd["url"]))
+            print(f"  -> [DEEPDIVE FALLBACK] {dd['file']} attached before forecast section")
+
     fc_payload = build_forecast_payload(
         name, market, ticker, currency, company_props, data, anchor, naver_cons=naver_cons
     )
@@ -3321,7 +3453,7 @@ def build_company_artifacts(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Auto-build segment charts, P&L drivers & Driver-based forecast simulator in Notion.")
+    parser = argparse.ArgumentParser(description="Auto-build segment charts, P&L drivers, deep-dive models & forecast simulator in Notion.")
     parser.add_argument("--ticker", default="", help="특정 티커만 실행 (예: 005930 또는 NVDA)")
     parser.add_argument("--stage", default="Research", help="티커 미지정 시 대상 Stage (기본: Research)")
     parser.add_argument("--start-year", type=int, default=2020, help="시계열 시작 연도 (기본: 2020)")
@@ -3372,7 +3504,7 @@ def main() -> None:
             if stg == args.stage:
                 targets.append(p)
 
-    print(f"[INFO] Segment + Driver Formula sync targets={len(targets)} | StartYear={args.start_year} | Models={gemini_models[:4]}")
+    print(f"[INFO] Segment + DeepDive sync targets={len(targets)} | StartYear={args.start_year} | Models={gemini_models[:4]}")
     if not targets:
         print(f"[ERROR] No matching company found (ticker='{target_ticker}', stage='{args.stage}')")
         sys.exit(1)
