@@ -102,32 +102,37 @@ def get_num(props: dict, key: str) -> float | None:
     return None
 
 
-def resolve_gemini_model() -> str:
+def resolve_gemini_models() -> list[str]:
     exclude = (
         "image", "tts", "audio", "live", "embedding",
         "aqa", "robotics", "computer-use", "veo", "imagen",
     )
-    url = f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}"
-    resp = requests.get(url, timeout=20)
-    if resp.status_code >= 400:
-        raise RuntimeError(f"Gemini models list failed ({resp.status_code}): {resp.text[:300]}")
-    models = resp.json().get("models", [])
-    cands = [
-        m["name"].replace("models/", "").strip()
-        for m in models
-        if "generateContent" in m.get("supportedGenerationMethods", [])
-        and m.get("name", "").lower().startswith("models/gemini")
-        and not any(ex in m.get("name", "").lower() for ex in exclude)
-    ]
-
     preferred = [
-        "gemini-3.5-flash",
         "gemini-3.5-flash-lite",
+        "gemini-3.5-flash",
         "gemini-3-flash",
         "gemini-3-flash-preview",
         "gemini-flash-latest",
         "gemini-3.5-pro",
     ]
+
+    cands: list[str] = []
+    url = f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}"
+    try:
+        resp = requests.get(url, timeout=20)
+        if resp.status_code == 200:
+            models = resp.json().get("models", [])
+            cands = [
+                m["name"].replace("models/", "").strip()
+                for m in models
+                if "generateContent" in m.get("supportedGenerationMethods", [])
+                and m.get("name", "").lower().startswith("models/gemini")
+                and not any(ex in m.get("name", "").lower() for ex in exclude)
+            ]
+        else:
+            print(f"[WARN] Gemini models list HTTP {resp.status_code}, using default fallback order.")
+    except requests.exceptions.RequestException as e:
+        print(f"[WARN] Gemini models list network error ({e}), using default fallback order.")
 
     def sort_key(name: str):
         low = name.lower()
@@ -139,26 +144,31 @@ def resolve_gemini_model() -> str:
 
     ordered: list[str] = []
     for p in preferred:
-        if p in cands and p not in ordered:
+        if (not cands or p in cands) and p not in ordered:
             ordered.append(p)
     for c in sorted(cands, key=sort_key, reverse=True):
         if c not in ordered:
             ordered.append(c)
-    if "gemini-3.5-flash-lite" not in ordered:
-        ordered.insert(0, "gemini-3.5-flash-lite")
 
+    # 빠른 응답 모델 우선 탐색 (타임아웃/503 시 예외로 죽지 않고 즉시 다음 모델 테스트)
     probe_body = {
         "contents": [{"parts": [{"text": "OK"}]}],
         "generationConfig": {"maxOutputTokens": 16},
     }
-    for m in ordered:
+    healthy: list[str] = []
+    for m in ordered[:8]:
         probe_url = f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent?key={GEMINI_API_KEY}"
-        r = requests.post(probe_url, json=probe_body, timeout=15)
-        if r.status_code == 200:
-            return m
-        print(f"[SKIP MODEL] {m} -> HTTP {r.status_code}")
+        try:
+            r = requests.post(probe_url, json=probe_body, timeout=12)
+            if r.status_code == 200:
+                healthy.append(m)
+                break
+            print(f"[SKIP MODEL] {m} -> HTTP {r.status_code}")
+        except requests.exceptions.RequestException as e:
+            print(f"[SKIP MODEL] {m} -> {type(e).__name__}: {e}")
 
-    raise RuntimeError(f"No callable Gemini model found among: {ordered[:10]}")
+    final_list = healthy + [m for m in ordered[:6] if m not in healthy]
+    return final_list or ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-flash-latest"]
 
 
 # ---------------------------------------------------------------------------
@@ -364,7 +374,7 @@ def fetch_company_financials_5y(fin_db_id: str, company_page_id: str, currency: 
 
 
 # ---------------------------------------------------------------------------
-# 2. Gemini 구조화 추출 (503/429 자동 재시도 & 모델 우회) + Python 수치 검증
+# 2. Gemini 구조화 추출 (타임아웃/503/429 자동 재시도 & 모델 우회) + Python 검증
 # ---------------------------------------------------------------------------
 def extract_segments_with_gemini(
     company: str,
@@ -372,7 +382,7 @@ def extract_segments_with_gemini(
     currency: str,
     filing_text: str,
     total_anchor: list[dict],
-    model_name: str,
+    model_candidates: list[str],
 ) -> dict:
     unit_target = "억원" if currency == "KRW" else "$M"
     anchor_str = json.dumps(total_anchor, ensure_ascii=False)
@@ -437,19 +447,14 @@ def extract_segments_with_gemini(
         "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
     }
 
-    fallback_models: list[str] = []
-    for m in (model_name, "gemini-3.5-flash-lite", "gemini-3-flash", "gemini-flash-latest"):
-        if m and m not in fallback_models:
-            fallback_models.append(m)
-
     last_err = ""
-    for m in fallback_models:
+    for m in model_candidates:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent?key={GEMINI_API_KEY}"
         for attempt in range(3):
             try:
                 resp = requests.post(url, json=body, timeout=120)
             except requests.exceptions.RequestException as e:
-                last_err = f"{m} network error: {e}"
+                last_err = f"{m} network/timeout error: {e}"
                 print(f"  -> [RETRY] {last_err}")
                 time.sleep(6 * (attempt + 1))
                 continue
@@ -457,6 +462,7 @@ def extract_segments_with_gemini(
             if resp.status_code == 200:
                 txt = resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
                 txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt, flags=re.IGNORECASE)
+                print(f"  -> [GEMINI OK] extracted via {m}")
                 return json.loads(txt)
 
             last_err = f"{m} HTTP {resp.status_code}: {resp.text[:250]}"
@@ -1105,7 +1111,7 @@ def main() -> None:
     comp_db_id = clean_notion_id(COMPANIES_DB_ID)
     fin_db_id = clean_notion_id(FINANCIALS_DB_ID)
     pages_base = get_pages_base_url()
-    gemini_model = resolve_gemini_model()
+    gemini_models = resolve_gemini_models()
 
     companies = query_all_pages(comp_db_id)
     target_ticker = args.ticker.strip().upper()
@@ -1122,7 +1128,7 @@ def main() -> None:
             if stg == args.stage:
                 targets.append(p)
 
-    print(f"[INFO] Segment sync targets={len(targets)} | Model={gemini_model}")
+    print(f"[INFO] Segment sync targets={len(targets)} | Models={gemini_models[:4]}")
     if not targets:
         print(f"[ERROR] No matching company found (ticker='{target_ticker}', stage='{args.stage}')")
         sys.exit(1)
@@ -1151,7 +1157,7 @@ def main() -> None:
                 filing_text, source_label = collect_us_filing_context(filing_id)
 
             anchor = fetch_company_financials_5y(fin_db_id, pid, currency)
-            raw_json = extract_segments_with_gemini(name, market, currency, filing_text, anchor, gemini_model)
+            raw_json = extract_segments_with_gemini(name, market, currency, filing_text, anchor, gemini_models)
             norm_data, val_status = normalize_and_validate(raw_json)
             art = build_company_artifacts(market, ticker, norm_data, source_label, val_status, pages_base)
             art.update({"page_id": pid, "name": name, "ticker": ticker})
