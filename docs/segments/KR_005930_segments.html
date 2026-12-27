@@ -1,0 +1,178 @@
+<!doctype html>
+<!-- ver:20261227185657 -->
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; min-height: 100%;
+    background: #191919; color: #e5e7eb;
+    font-family: Inter, -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Malgun Gothic', sans-serif;
+  }
+  body { padding: 10px 12px; overflow-y: auto; }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+    width: 100%;
+  }
+  @media (max-width: 640px) {
+    .grid { grid-template-columns: 1fr; }
+  }
+  .card {
+    background: #1f1f1f;
+    border: 1px solid #2b2b2b;
+    border-radius: 10px;
+    padding: 12px 14px 8px 14px;
+    display: flex;
+    flex-direction: column;
+  }
+  .hdr {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 8px; margin-bottom: 4px;
+  }
+  .title-wrap { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+  .title {
+    font-size: 13.5px; font-weight: 700; color: #f3f4f6;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .sub { font-size: 11px; color: #9ca3af; white-space: nowrap; }
+  .tabs { display: flex; gap: 5px; flex-shrink: 0; }
+  .tab-btn {
+    background: #262626; color: #9ca3af; border: 1px solid #374151;
+    border-radius: 6px; padding: 2px 9px; font-size: 11px; font-weight: 600; cursor: pointer;
+  }
+  .tab-btn:hover { color: #f3f4f6; border-color: #6b7280; }
+  .tab-btn.active { background: #334155; color: #f8fafc; border-color: #60a5fa; }
+  .plot { width: 100%; height: 225px; }
+</style>
+</head>
+<body>
+<div class="grid">
+<div class="card">
+  <div class="hdr">
+    <div class="title-wrap"><span class="title">DX 부문 (억원)</span></div>
+    <div class="tabs"><button class="tab-btn active" data-card="0" data-tab="0" onclick="switchTab(0,0)">Rev</button><button class="tab-btn" data-card="0" data-tab="1" onclick="switchTab(0,1)">비중</button><button class="tab-btn" data-card="0" data-tab="2" onclick="switchTab(0,2)">OP</button></div>
+  </div>
+  <div class="plot" id="plot-0"></div>
+</div><div class="card">
+  <div class="hdr">
+    <div class="title-wrap"><span class="title">스마트폰 등 (억원)</span><span class="sub">DX 부문</span></div>
+    <div class="tabs"><button class="tab-btn active" data-card="1" data-tab="0" onclick="switchTab(1,0)">Rev</button><button class="tab-btn" data-card="1" data-tab="1" onclick="switchTab(1,1)">비중</button></div>
+  </div>
+  <div class="plot" id="plot-1"></div>
+</div><div class="card">
+  <div class="hdr">
+    <div class="title-wrap"><span class="title">TV, 모니터 등 (억원)</span><span class="sub">DX 부문</span></div>
+    <div class="tabs"><button class="tab-btn active" data-card="2" data-tab="0" onclick="switchTab(2,0)">Rev</button><button class="tab-btn" data-card="2" data-tab="1" onclick="switchTab(2,1)">비중</button></div>
+  </div>
+  <div class="plot" id="plot-2"></div>
+</div><div class="card">
+  <div class="hdr">
+    <div class="title-wrap"><span class="title">DS 부문 (억원)</span></div>
+    <div class="tabs"><button class="tab-btn active" data-card="3" data-tab="0" onclick="switchTab(3,0)">Rev</button><button class="tab-btn" data-card="3" data-tab="1" onclick="switchTab(3,1)">비중</button><button class="tab-btn" data-card="3" data-tab="2" onclick="switchTab(3,2)">OP</button></div>
+  </div>
+  <div class="plot" id="plot-3"></div>
+</div><div class="card">
+  <div class="hdr">
+    <div class="title-wrap"><span class="title">메모리 (억원)</span><span class="sub">DS 부문</span></div>
+    <div class="tabs"><button class="tab-btn active" data-card="4" data-tab="0" onclick="switchTab(4,0)">Rev</button><button class="tab-btn" data-card="4" data-tab="1" onclick="switchTab(4,1)">비중</button></div>
+  </div>
+  <div class="plot" id="plot-4"></div>
+</div><div class="card">
+  <div class="hdr">
+    <div class="title-wrap"><span class="title">SDC (억원)</span></div>
+    <div class="tabs"><button class="tab-btn active" data-card="5" data-tab="0" onclick="switchTab(5,0)">Rev</button><button class="tab-btn" data-card="5" data-tab="1" onclick="switchTab(5,1)">비중</button><button class="tab-btn" data-card="5" data-tab="2" onclick="switchTab(5,2)">OP</button></div>
+  </div>
+  <div class="plot" id="plot-5"></div>
+</div><div class="card">
+  <div class="hdr">
+    <div class="title-wrap"><span class="title">디스플레이 패널 (억원)</span><span class="sub">SDC</span></div>
+    <div class="tabs"><button class="tab-btn active" data-card="6" data-tab="0" onclick="switchTab(6,0)">Rev</button><button class="tab-btn" data-card="6" data-tab="1" onclick="switchTab(6,1)">비중</button></div>
+  </div>
+  <div class="plot" id="plot-6"></div>
+</div><div class="card">
+  <div class="hdr">
+    <div class="title-wrap"><span class="title">Harman (억원)</span></div>
+    <div class="tabs"><button class="tab-btn active" data-card="7" data-tab="0" onclick="switchTab(7,0)">Rev</button><button class="tab-btn" data-card="7" data-tab="1" onclick="switchTab(7,1)">비중</button><button class="tab-btn" data-card="7" data-tab="2" onclick="switchTab(7,2)">OP</button></div>
+  </div>
+  <div class="plot" id="plot-7"></div>
+</div>
+</div>
+<script>
+const PERIODS = ["2023", "2024", "2025", "2026.3Q누적"];
+const CARDS = [{"title": "DX 부문 (억원)", "tabs": [{"label": "Rev", "values": [null, 1748876.83, 1879673.46, 1527316.08], "unit": "억원", "color": "#e07a5f"}, {"label": "비중", "values": [null, 58.1, 56.3, 30.5], "unit": "%", "color": "#94a3b8"}, {"label": "OP", "values": [null, 124398.97, 128526.5, 13236.61], "unit": "억원", "color": "#f2cc8f"}]}, {"title": "스마트폰 등 (억원)", "subtitle": "DX 부문", "tabs": [{"label": "Rev", "values": [1144248.62, 1264744.38, 1070843.52, null], "unit": "억원", "color": "#f2cc8f"}, {"label": "비중", "values": [44.2, 42.0, 32.1, null], "unit": "%", "color": "#94a3b8"}]}, {"title": "TV, 모니터 등 (억원)", "subtitle": "DX 부문", "tabs": [{"label": "Rev", "values": [309316.28, 308608.8, 226758.28, null], "unit": "억원", "color": "#60a5fa"}, {"label": "비중", "values": [11.9, 10.3, 6.8, null], "unit": "%", "color": "#94a3b8"}]}, {"title": "DS 부문 (억원)", "tabs": [{"label": "Rev", "values": [null, 1110659.5, 1301281.62, 3563358.14], "unit": "억원", "color": "#81b29a"}, {"label": "비중", "values": [null, 36.9, 39.0, 71.2], "unit": "%", "color": "#94a3b8"}, {"label": "OP", "values": [null, 150944.86, 248580.75, 2493957.7], "unit": "억원", "color": "#f2cc8f"}]}, {"title": "메모리 (억원)", "subtitle": "DS 부문", "tabs": [{"label": "Rev", "values": [844630.05, 1040811.79, 3363141.1, null], "unit": "억원", "color": "#60a5fa"}, {"label": "비중", "values": [32.6, 34.6, 100.8, null], "unit": "%", "color": "#94a3b8"}]}, {"title": "SDC (억원)", "tabs": [{"label": "Rev", "values": [null, 291578.2, 298416.61, 221758.54], "unit": "억원", "color": "#f2cc8f"}, {"label": "비중", "values": [null, 9.7, 8.9, 4.4], "unit": "%", "color": "#94a3b8"}, {"label": "OP", "values": [null, 37334.29, 41163.08, 21502.08], "unit": "억원", "color": "#f2cc8f"}]}, {"title": "디스플레이 패널 (억원)", "subtitle": "SDC", "tabs": [{"label": "Rev", "values": [291578.2, 298416.61, 221758.54, null], "unit": "억원", "color": "#c084fc"}, {"label": "비중", "values": [11.3, 9.9, 6.6, null], "unit": "%", "color": "#94a3b8"}]}, {"title": "Harman (억원)", "tabs": [{"label": "Rev", "values": [null, 142749.3, 157833.25, 127224.13], "unit": "억원", "color": "#60a5fa"}, {"label": "비중", "values": [null, 4.7, 4.7, 2.5], "unit": "%", "color": "#94a3b8"}, {"label": "OP", "values": [null, 13075.8, 15310.94, 12441.79], "unit": "억원", "color": "#f2cc8f"}]}];
+const X_IDX = PERIODS.map((_, i) => i);
+
+function fmtVal(v, unit) {
+  if (v === null || v === undefined) return "";
+  const absV = Math.abs(v);
+  const s = absV >= 1000
+    ? v.toLocaleString('en-US', { maximumFractionDigits: 0 })
+    : v.toLocaleString('en-US', { maximumFractionDigits: 1 });
+  return unit === "%" ? s + "%" : s;
+}
+
+function switchTab(cardIdx, tabIdx) {
+  document.querySelectorAll('.tab-btn[data-card="' + cardIdx + '"]').forEach(btn => {
+    btn.classList.toggle('active', Number(btn.dataset.tab) === tabIdx);
+  });
+  const t = CARDS[cardIdx].tabs[tabIdx];
+  const texts = t.values.map(v => fmtVal(v, t.unit));
+  const valid = t.values.filter(v => v !== null && v !== undefined);
+  const minV = valid.length ? Math.min(0, ...valid) : 0;
+  const maxV = valid.length ? Math.max(...valid) : 10;
+  const span = Math.max(Math.abs(maxV - minV), 1);
+  const yMin = minV < 0 ? minV - span * 0.18 : 0;
+  const yMax = maxV + span * 0.24;
+
+  const trace = {
+    x: X_IDX,
+    y: t.values,
+    type: 'scatter',
+    mode: 'lines+markers+text',
+    text: texts,
+    textposition: 'top center',
+    textfont: { size: 11, color: '#e5e7eb' },
+    cliponaxis: false,
+    line: { color: t.color, width: 2.3, shape: 'linear' },
+    marker: { size: 6, color: t.color, line: { color: '#1f1f1f', width: 1.5 } },
+    customdata: PERIODS,
+    hovertemplate: '%{customdata}<br><b>' + t.label + '</b>: %{y:,.1f} ' + t.unit + '<extra></extra>'
+  };
+
+  const layout = {
+    paper_bgcolor: '#1f1f1f',
+    plot_bgcolor: '#1f1f1f',
+    margin: { l: 48, r: 28, t: 22, b: 30 },
+    xaxis: {
+      tickmode: 'array',
+      tickvals: X_IDX,
+      ticktext: PERIODS,
+      range: [-0.45, Math.max(PERIODS.length - 0.55, 0.55)],
+      showgrid: false, zeroline: false,
+      tickfont: { size: 11, color: '#9ca3af' },
+      linecolor: 'rgba(156,163,175,0.2)'
+    },
+    yaxis: {
+      range: [yMin, yMax],
+      showgrid: true, gridcolor: 'rgba(156,163,175,0.12)',
+      zeroline: true, zerolinecolor: 'rgba(156,163,175,0.28)',
+      tickfont: { size: 10, color: '#9ca3af' },
+      ticksuffix: t.unit === '%' ? '%' : ''
+    },
+    showlegend: false
+  };
+  Plotly.react('plot-' + cardIdx, [trace], layout, { displayModeBar: false, responsive: true });
+}
+
+CARDS.forEach((_, i) => switchTab(i, 0));
+window.addEventListener('resize', () => {
+  CARDS.forEach((_, i) => Plotly.Plots.resize('plot-' + i));
+});
+</script>
+</body>
+</html>
