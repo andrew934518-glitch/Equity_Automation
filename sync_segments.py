@@ -1,0 +1,880 @@
+import argparse
+import io
+import json
+import os
+import re
+import time
+import warnings
+import zipfile
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
+
+from bs4 import BeautifulSoup
+import plotly.graph_objects as go
+import requests
+
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+
+NOTION_TOKEN = os.environ["NOTION_TOKEN"].strip()
+COMPANIES_DB_ID = os.environ["NOTION_COMPANIES_DB_ID"].strip()
+FINANCIALS_DB_ID = os.environ["NOTION_FINANCIALS_DB_ID"].strip()
+DART_API_KEY = os.environ["DART_API_KEY"].strip()
+SEC_USER_AGENT = os.environ["SEC_USER_AGENT"].strip()
+GEMINI_API_KEY = os.environ["GEMINI_API_KEY"].strip()
+GITHUB_REPO = os.environ.get("GITHUB_REPOSITORY", "").strip()
+
+NOTION_HEADERS = {
+    "Authorization": f"Bearer {NOTION_TOKEN}",
+    "Notion-Version": "2022-06-28",
+    "Content-Type": "application/json",
+}
+SEC_HEADERS = {
+    "User-Agent": SEC_USER_AGENT,
+    "Accept-Encoding": "gzip, deflate",
+}
+KST = timezone(timedelta(hours=9))
+SEG_DIR = Path("docs/segments")
+SEG_DIR.mkdir(parents=True, exist_ok=True)
+
+MARKER_START = "[AUTO_SEG_START]"
+MARKER_END = "[AUTO_SEG_END]"
+
+
+def clean_notion_id(raw_id: str) -> str:
+    cleaned = raw_id.split("?")[0].replace("-", "")
+    matches = re.findall(r"([0-9a-fA-F]{32})", cleaned)
+    if not matches:
+        raise ValueError(f"Invalid Notion ID: {raw_id}")
+    return matches[-1]
+
+
+def get_pages_base_url() -> str:
+    if "/" in GITHUB_REPO:
+        owner, repo = GITHUB_REPO.split("/", 1)
+        return f"https://{owner}.github.io/{repo}"
+    raise RuntimeError("GITHUB_REPOSITORY env var is required for GitHub Pages URLs.")
+
+
+def notion_request(method: str, url: str, json_body: dict | None = None) -> dict:
+    for attempt in range(5):
+        resp = requests.request(method, url, headers=NOTION_HEADERS, json=json_body, timeout=30)
+        if resp.status_code in (429, 502, 503, 529):
+            time.sleep(int(resp.headers.get("Retry-After", 2 ** attempt)))
+            continue
+        if resp.status_code >= 400:
+            raise RuntimeError(f"Notion {resp.status_code} {url}: {resp.text[:400]}")
+        return resp.json()
+    raise RuntimeError(f"Notion API failed after retries: {url}")
+
+
+def query_all_pages(db_id: str, filter_obj: dict | None = None) -> list[dict]:
+    url = f"https://api.notion.com/v1/databases/{db_id}/query"
+    results = []
+    payload: dict = {"page_size": 100}
+    if filter_obj:
+        payload["filter"] = filter_obj
+    while True:
+        data = notion_request("POST", url, payload)
+        results.extend(data.get("results", []))
+        if not data.get("has_more"):
+            break
+        payload["start_cursor"] = data["next_cursor"]
+    return results
+
+
+def get_text(props: dict, key: str) -> str:
+    prop = props.get(key, {})
+    ptype = prop.get("type")
+    if ptype == "title":
+        return "".join(t.get("plain_text", "") for t in prop.get("title", [])).strip()
+    if ptype == "rich_text":
+        return "".join(t.get("plain_text", "") for t in prop.get("rich_text", [])).strip()
+    if ptype == "select":
+        sel = prop.get("select")
+        return sel["name"].strip() if sel else ""
+    return ""
+
+
+def get_num(props: dict, key: str) -> float | None:
+    prop = props.get(key, {})
+    if prop.get("type") == "number":
+        return prop.get("number")
+    return None
+
+
+def resolve_gemini_model() -> str:
+    exclude = ("image", "tts", "audio", "live", "embedding", "aqa", "robotics", "veo", "imagen")
+    url = f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}"
+    models = requests.get(url, timeout=20).json().get("models", [])
+    cands = [
+        m["name"].replace("models/", "").strip()
+        for m in models
+        if "generateContent" in m.get("supportedGenerationMethods", [])
+        and m.get("name", "").lower().startswith("models/gemini")
+        and not any(ex in m.get("name", "").lower() for ex in exclude)
+    ]
+    for pref in ("gemini-2.5-flash", "gemini-flash-latest", "gemini-2.5-pro", "gemini-2.0-flash"):
+        if pref in cands:
+            return pref
+    if not cands:
+        raise RuntimeError("No usable Gemini model found.")
+    return cands[0]
+
+
+# ---------------------------------------------------------------------------
+# 1. 공시 원문 추출 (KR OpenDART / US SEC EDGAR)
+# ---------------------------------------------------------------------------
+def html_to_structured_text(raw_html: str) -> str:
+    soup = BeautifulSoup(raw_html, "html.parser")
+    for tag in soup(["script", "style"]):
+        tag.decompose()
+    lines = []
+    for tr in soup.find_all("tr"):
+        cells = [re.sub(r"\s+", " ", c.get_text(" ", strip=True)) for c in tr.find_all(["th", "td"])]
+        cells = [c for c in cells if c]
+        if cells:
+            tr.replace_with("\n" + " | ".join(cells) + "\n")
+    text = soup.get_text("\n")
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def slice_relevant_windows(full_text: str, keywords: list[str], window: int = 14000, max_total: int = 65000) -> str:
+    chunks = []
+    seen_ranges: list[tuple[int, int]] = []
+    lower_txt = full_text.lower()
+
+    for kw in keywords:
+        start_search = 0
+        hits = 0
+        while hits < 3:
+            idx = lower_txt.find(kw.lower(), start_search)
+            if idx == -1:
+                break
+            start_search = idx + len(kw)
+            s = max(0, idx - 800)
+            e = min(len(full_text), idx + window)
+            if any(not (e <= rs or s >= re_) for rs, re_ in seen_ranges):
+                continue
+            seen_ranges.append((s, e))
+            chunks.append(f"\n--- [발췌: {kw}] ---\n{full_text[s:e]}")
+            hits += 1
+            if sum(len(c) for c in chunks) >= max_total:
+                return "\n".join(chunks)[:max_total]
+
+    if not chunks:
+        return full_text[:max_total]
+    return "\n".join(chunks)[:max_total]
+
+
+def fetch_dart_document_text(rcept_no: str) -> str:
+    url = "https://opendart.fss.or.kr/api/document.xml"
+    resp = requests.get(url, params={"crtfc_key": DART_API_KEY, "rcept_no": rcept_no}, timeout=60)
+    resp.raise_for_status()
+    if resp.content[:2] != b"PK":
+        raise RuntimeError(f"DART document.xml returned non-ZIP for {rcept_no}")
+    with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+        xml_names = sorted(zf.namelist(), key=lambda n: zf.getinfo(n).file_size, reverse=True)
+        raw = zf.read(xml_names[0])
+    for enc in ("utf-8", "cp949", "euc-kr"):
+        try:
+            decoded = raw.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    else:
+        decoded = raw.decode("utf-8", errors="ignore")
+    return html_to_structured_text(decoded)
+
+
+def collect_kr_filing_context(corp_code: str) -> tuple[str, str]:
+    bgn_de = (datetime.now(KST) - timedelta(days=730)).strftime("%Y%m%d")
+    url = "https://opendart.fss.or.kr/api/list.json"
+    selected: list[dict] = []
+
+    for pblntf_ty in ("A", "C"):  # A: 정기공시(사업/반기/분기), C: 발행공시(IPO 증권신고서)
+        resp = requests.get(
+            url,
+            params={
+                "crtfc_key": DART_API_KEY,
+                "corp_code": corp_code.zfill(8),
+                "bgn_de": bgn_de,
+                "pblntf_ty": pblntf_ty,
+                "page_count": 30,
+            },
+            timeout=30,
+        )
+        data = resp.json()
+        if data.get("status") != "000":
+            continue
+        items = data.get("list", [])
+        if pblntf_ty == "A":
+            annual = next((x for x in items if "사업보고서" in x.get("report_nm", "")), None)
+            interim = next(
+                (x for x in items if any(k in x.get("report_nm", "") for k in ("분기보고서", "반기보고서"))),
+                None,
+            )
+            if interim and (not annual or interim["rcept_dt"] > annual["rcept_dt"]):
+                selected.append(interim)
+            if annual:
+                selected.append(annual)
+        elif not selected:
+            ipo = next((x for x in items if "증권신고서" in x.get("report_nm", "")), None)
+            if ipo:
+                selected.append(ipo)
+
+    if not selected:
+        raise RuntimeError(f"No DART periodic/IPO filings found for {corp_code}")
+
+    keywords = [
+        "주요 제품 및 서비스",
+        "매출 및 수주상황",
+        "부문별 정보",
+        "영업부문",
+        "부문별 매출",
+        "사업의 개요",
+    ]
+    parts = []
+    labels = []
+    for item in selected[:2]:
+        rno = item["rcept_no"]
+        rnm = item["report_nm"]
+        rdt = item["rcept_dt"]
+        labels.append(f"{rnm}({rdt})")
+        txt = fetch_dart_document_text(rno)
+        sliced = slice_relevant_windows(txt, keywords, window=14000, max_total=45000)
+        parts.append(f"=== DART 공시: {rnm} ({rdt}) ===\n{sliced}")
+        time.sleep(0.2)
+
+    return "\n\n".join(parts)[:80000], ", ".join(labels)
+
+
+def collect_us_filing_context(cik: str) -> tuple[str, str]:
+    cik10 = cik.zfill(10)
+    cik_int = str(int(cik10))
+    url = f"https://data.sec.gov/submissions/CIK{cik10}.json"
+    recent = requests.get(url, headers=SEC_HEADERS, timeout=30).json()["filings"]["recent"]
+
+    forms = recent.get("form", [])
+    dates = recent.get("filingDate", [])
+    accs = recent.get("accessionNumber", [])
+    docs = recent.get("primaryDocument", [])
+
+    annual = None
+    quarterly = None
+    for form, dt, acc, doc in zip(forms, dates, accs, docs):
+        if form in ("10-K", "20-F") and annual is None:
+            annual = (form, dt, acc, doc)
+        elif form == "10-Q" and quarterly is None:
+            quarterly = (form, dt, acc, doc)
+        if annual and quarterly:
+            break
+
+    chosen = []
+    if quarterly and (not annual or quarterly[1] > annual[1]):
+        chosen.append(quarterly)
+    if annual:
+        chosen.append(annual)
+    if not chosen:
+        raise RuntimeError(f"No SEC 10-K/10-Q/20-F found for CIK {cik10}")
+
+    keywords = [
+        "segment information",
+        "reportable segments",
+        "disaggregation of revenue",
+        "revenue by",
+        "item 1. business",
+        "operating segments",
+    ]
+    parts = []
+    labels = []
+    for form, dt, acc, doc in chosen[:2]:
+        doc_url = f"https://www.sec.gov/Archives/edgar/data/{cik_int}/{acc.replace('-', '')}/{doc}"
+        html = requests.get(doc_url, headers=SEC_HEADERS, timeout=45).text
+        txt = html_to_structured_text(html)
+        sliced = slice_relevant_windows(txt, keywords, window=14000, max_total=45000)
+        parts.append(f"=== SEC Filing: {form} ({dt}) ===\n{sliced}")
+        labels.append(f"{form}({dt})")
+        time.sleep(0.2)
+
+    return "\n\n".join(parts)[:80000], ", ".join(labels)
+
+
+def fetch_company_financials_5y(fin_db_id: str, company_page_id: str, currency: str) -> list[dict]:
+    pages = query_all_pages(
+        fin_db_id,
+        filter_obj={
+            "and": [
+                {"property": "Company", "relation": {"contains": company_page_id}},
+                {"property": "Period_Type", "select": {"equals": "Annual"}},
+            ]
+        },
+    )
+    rows = []
+    for p in pages:
+        pr = p["properties"]
+        yr = get_num(pr, "Year")
+        rev_b = get_num(pr, "Revenue_B")
+        op_b = get_num(pr, "OpIncome_B")
+        if yr is not None and rev_b is not None:
+            # KRW: 십억원(B) -> 억원(*10) / USD: 십억달러(B) -> 백만달러(*1000)
+            mult = 10.0 if currency == "KRW" else 1000.0
+            rows.append({
+                "period": str(int(yr)),
+                "revenue": round(rev_b * mult, 2),
+                "op": round(op_b * mult, 2) if op_b is not None else None,
+            })
+    rows.sort(key=lambda x: x["period"])
+    return rows[-5:]
+
+
+# ---------------------------------------------------------------------------
+# 2. Gemini 구조화 추출 + Python 수치 검증
+# ---------------------------------------------------------------------------
+def extract_segments_with_gemini(
+    company: str,
+    market: str,
+    currency: str,
+    filing_text: str,
+    total_anchor: list[dict],
+    model_name: str,
+) -> dict:
+    unit_target = "억원" if currency == "KRW" else "$M"
+    anchor_str = json.dumps(total_anchor, ensure_ascii=False)
+
+    prompt = f"""너는 기관 주식 리서치 애널리스트다. 아래 공시 원문에서 '{company}'의 사업구조와 부문별 매출/영업이익 시계열을 정밀 추출하라.
+
+[기준 정보]
+- 시장: {market} / 목표 통화 단위: {unit_target} (원문 단위가 천원·백만원·조원·$K·$B이면 반드시 {unit_target}으로 정확히 환산)
+- 전사 연간 실적 기준표 (단위: {unit_target}, 교차검증용): {anchor_str}
+
+[추출 규칙]
+1. 기간(periods)은 과거 연간(최소 3개년) + 최신 분기/누적 실적이 공시에 있으면 맨 뒤에 포함(예: ["2023", "2024", "2025", "2026.3Q누적"]). 모든 배열 길이는 periods와 정확히 일치해야 하며, 결측은 null로 표기.
+2. 대분류 사업부(segments)는 공시 기준 2~5개로 정리하고, 핵심 사업부에 하위 세부 매출 분류가 공시되어 있으면 sub_segments(최대 2~4개)에 넣어 계층화하라.
+3. 각 사업부별 bullets는 2~3개 한국어 핵심 문장으로 작성하라(수익인식·과금 방식, 핵심 제품/고객사, 마진/진입장벽, 성장 드라이버).
+4. 비중(%)이나 OPM(%)은 계산하지 말고 공시 원문의 매출(revenue)과 영업이익(op, 미공시 시 null 배열) 숫자만 정확히 추출하라.
+5. 전사 total의 revenue/op도 같은 periods에 맞춰 채워라.
+
+[반드시 출력할 JSON 스키마]
+{{
+  "unit": "{unit_target}",
+  "business_summary": "1. 동사의 사업구조는 ... 로 구성된다. (핵심 공급형태와 과금방식 포함 1~2문장)",
+  "periods": ["2023", "2024", "2025"],
+  "total": {{
+    "revenue": [100.0, 120.0, 150.0],
+    "op": [10.0, 15.0, 22.0]
+  }},
+  "segments": [
+    {{
+      "name": "대분류 사업부명",
+      "revenue": [60.0, 75.0, 95.0],
+      "op": [null, null, null],
+      "bullets": ["핵심 특성 1", "핵심 특성 2"],
+      "sub_segments": [
+        {{
+          "name": "세부 항목명 (없으면 sub_segments를 빈 배열 []로)",
+          "revenue": [40.0, 50.0, 65.0],
+          "op": [null, null, null],
+          "bullets": ["세부 설명 1", "세부 설명 2"]
+        }}
+      ]
+    }}
+  ],
+  "notes": "내부거래 제거, 단위 환산, 사업부 개편 등 특이사항 1줄"
+}}
+
+[공시 원문 발췌]
+{filing_text}
+"""
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
+    body = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "temperature": 0.1,
+            "responseMimeType": "application/json",
+        },
+    }
+    resp = requests.post(url, json=body, timeout=90)
+    resp.raise_for_status()
+    txt = resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+    txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt, flags=re.IGNORECASE)
+    return json.loads(txt)
+
+
+def normalize_and_validate(data: dict) -> tuple[dict, str]:
+    periods = data.get("periods", [])
+    n = len(periods)
+    if n == 0:
+        raise RuntimeError("Gemini returned empty periods.")
+
+    def pad(arr):
+        arr = arr if isinstance(arr, list) else []
+        out = []
+        for i in range(n):
+            v = arr[i] if i < len(arr) else None
+            try:
+                out.append(round(float(v), 2) if v is not None else None)
+            except (TypeError, ValueError):
+                out.append(None)
+        return out
+
+    tot = data.setdefault("total", {})
+    tot["revenue"] = pad(tot.get("revenue"))
+    tot["op"] = pad(tot.get("op"))
+    tot["opm"] = [
+        round((o / r) * 100.0, 1) if (r and r > 0 and o is not None) else None
+        for r, o in zip(tot["revenue"], tot["op"])
+    ]
+
+    segs = data.get("segments", [])
+    for seg in segs:
+        seg["revenue"] = pad(seg.get("revenue"))
+        seg["op"] = pad(seg.get("op"))
+        for sub in seg.get("sub_segments", []):
+            sub["revenue"] = pad(sub.get("revenue"))
+            sub["op"] = pad(sub.get("op"))
+
+    # 분모: 전사 매출 우선, 없으면 대분류 합계
+    seg_sums = []
+    for i in range(n):
+        vals = [s["revenue"][i] for s in segs if s["revenue"][i] is not None]
+        seg_sums.append(sum(vals) if vals else None)
+
+    denoms = [
+        tot["revenue"][i] if (tot["revenue"][i] and tot["revenue"][i] > 0) else seg_sums[i]
+        for i in range(n)
+    ]
+
+    for seg in segs:
+        seg["share"] = [
+            round((v / d) * 100.0, 1) if (v is not None and d and d > 0) else None
+            for v, d in zip(seg["revenue"], denoms)
+        ]
+        for sub in seg.get("sub_segments", []):
+            sub["share"] = [
+                round((v / d) * 100.0, 1) if (v is not None and d and d > 0) else None
+                for v, d in zip(sub["revenue"], denoms)
+            ]
+
+    # 최신 기간 기준 정합성 검증
+    status = "검증 통과"
+    if seg_sums[-1] is not None and tot["revenue"][-1] and tot["revenue"][-1] > 0:
+        diff_pct = abs(seg_sums[-1] - tot["revenue"][-1]) / tot["revenue"][-1] * 100.0
+        if diff_pct > 15.0:
+            status = f"⚠️ 검수 권장 (부문합 vs 전사 괴리 {diff_pct:.1f}% — 내부거래 제거/단위 확인)"
+        else:
+            status = f"정합성 통과 (부문합 vs 전사 차이 {diff_pct:.1f}%)"
+
+    return data, status
+
+
+# ---------------------------------------------------------------------------
+# 3. 제논 스타일 다크모드 탭 전환 차트 HTML 생성 (GitHub Pages 호스팅)
+# ---------------------------------------------------------------------------
+def render_tabbed_chart_html(
+    title: str,
+    periods: list[str],
+    tabs: list[dict],
+    out_path: Path,
+) -> None:
+    """tabs: [{"label": "Rev", "values": [...], "unit": "억원", "color": "#e07a5f"}, ...]"""
+    tabs_json = json.dumps(tabs, ensure_ascii=False)
+    periods_json = json.dumps(periods, ensure_ascii=False)
+
+    btn_html = "".join(
+        f'<button class="tab-btn{" active" if i == 0 else ""}" onclick="switchTab({i})">{t["label"]}</button>'
+        for i, t in enumerate(tabs)
+    )
+
+    html = f"""<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+<style>
+  * {{ box-sizing: border-box; }}
+  html, body {{
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: #191919; color: #e5e7eb; overflow: hidden;
+    font-family: Inter, -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Malgun Gothic', sans-serif;
+  }}
+  .wrap {{ display: flex; flex-direction: column; height: 100vh; padding: 10px 14px 6px 14px; }}
+  .hdr {{ display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; gap: 8px; }}
+  .title {{ font-size: 14px; font-weight: 700; color: #f3f4f6; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+  .tabs {{ display: flex; gap: 6px; flex-shrink: 0; }}
+  .tab-btn {{
+    background: #262626; color: #9ca3af; border: 1px solid #374151;
+    border-radius: 6px; padding: 3px 10px; font-size: 11px; font-weight: 600; cursor: pointer;
+    transition: all 0.15s ease;
+  }}
+  .tab-btn:hover {{ color: #f3f4f6; border-color: #6b7280; }}
+  .tab-btn.active {{ background: #334155; color: #f8fafc; border-color: #60a5fa; }}
+  #chart {{ flex: 1; width: 100%; min-height: 0; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hdr">
+    <div class="title">{title}</div>
+    <div class="tabs">{btn_html}</div>
+  </div>
+  <div id="chart"></div>
+</div>
+<script>
+const PERIODS = {periods_json};
+const TABS = {tabs_json};
+
+function fmtVal(v, unit) {{
+  if (v === null || v === undefined) return "";
+  const s = Math.abs(v) >= 1000 ? v.toLocaleString('en-US', {{maximumFractionDigits: 1}}) : String(v);
+  return unit === "%" ? s + "%" : s;
+}}
+
+function switchTab(idx) {{
+  document.querySelectorAll(".tab-btn").forEach((b, i) => b.classList.toggle("active", i === idx));
+  const t = TABS[idx];
+  const texts = t.values.map(v => fmtVal(v, t.unit));
+  const trace = {{
+    x: PERIODS,
+    y: t.values,
+    type: 'scatter',
+    mode: 'lines+markers+text',
+    text: texts,
+    textposition: 'top center',
+    textfont: {{ size: 11, color: '#e5e7eb' }},
+    line: {{ color: t.color, width: 2.2, shape: 'linear' }},
+    marker: {{ size: 6, color: t.color, line: {{ color: '#191919', width: 1.5 }} }},
+    hovertemplate: '%{{x}}<br><b>' + t.label + '</b>: %{{y:,.2f}} ' + t.unit + '<extra></extra>'
+  }};
+  const valid = t.values.filter(v => v !== null && v !== undefined);
+  const yMin = valid.length ? Math.min(0, ...valid) * 1.12 : 0;
+  const yMax = valid.length ? Math.max(...valid) * 1.22 : 10;
+  const layout = {{
+    paper_bgcolor: '#191919',
+    plot_bgcolor: '#191919',
+    margin: {{ l: 42, r: 18, t: 16, b: 34 }},
+    xaxis: {{
+      showgrid: false, zeroline: false,
+      tickfont: {{ size: 11, color: '#9ca3af' }},
+      linecolor: 'rgba(156,163,175,0.2)'
+    }},
+    yaxis: {{
+      range: [yMin, yMax === yMin ? yMax + 1 : yMax],
+      showgrid: true, gridcolor: 'rgba(156,163,175,0.12)',
+      zeroline: true, zerolinecolor: 'rgba(156,163,175,0.28)',
+      tickfont: {{ size: 10, color: '#9ca3af' }},
+      ticksuffix: t.unit === '%' ? '%' : ''
+    }},
+    showlegend: false
+  }};
+  Plotly.react('chart', [trace], layout, {{ displayModeBar: false, responsive: true }});
+}}
+switchTab(0);
+</script>
+</body>
+</html>"""
+    out_path.write_text(html, encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# 4. 노션 블록 조립 & 마커 구간 안전 교체
+# ---------------------------------------------------------------------------
+def b_heading(level: int, text: str) -> dict:
+    key = f"heading_{level}"
+    return {"object": "block", "type": key, key: {"rich_text": [{"type": "text", "text": {"content": text[:1800]}}], "color": "default"}}
+
+
+def b_para(text: str, color: str = "default", italic: bool = False) -> dict:
+    return {
+        "object": "block",
+        "type": "paragraph",
+        "paragraph": {
+            "rich_text": [{
+                "type": "text",
+                "text": {"content": text[:1800]},
+                "annotations": {"italic": italic, "color": color},
+            }]
+        },
+    }
+
+
+def b_bullet(text: str) -> dict:
+    return {
+        "object": "block",
+        "type": "bulleted_list_item",
+        "bulleted_list_item": {"rich_text": [{"type": "text", "text": {"content": text[:1800]}}]},
+    }
+
+
+def b_embed(url: str) -> dict:
+    return {"object": "block", "type": "embed", "embed": {"url": url}}
+
+
+def b_columns(cols: list[list[dict]]) -> dict:
+    return {
+        "object": "block",
+        "type": "column_list",
+        "column_list": {
+            "children": [
+                {"object": "block", "type": "column", "column": {"children": c}}
+                for c in cols
+            ]
+        },
+    }
+
+
+def b_raw_table(periods: list[str], data: dict) -> dict:
+    unit = data.get("unit", "")
+    header = [f"구분 ({unit})"] + periods
+    rows = [header]
+    rows.append(["전사 매출"] + [str(v) if v is not None else "-" for v in data["total"]["revenue"]])
+    if any(v is not None for v in data["total"]["op"]):
+        rows.append(["전사 영업이익"] + [str(v) if v is not None else "-" for v in data["total"]["op"]])
+    for seg in data.get("segments", []):
+        rows.append([f"[대] {seg['name']}"] + [str(v) if v is not None else "-" for v in seg["revenue"]])
+        for sub in seg.get("sub_segments", []):
+            rows.append([f"  └ {sub['name']}"] + [str(v) if v is not None else "-" for v in sub["revenue"]])
+
+    width = len(header)
+    table_rows = [
+        {
+            "object": "block",
+            "type": "table_row",
+            "table_row": {
+                "cells": [[{"type": "text", "text": {"content": str(cell)[:120]}}] for cell in r[:width]]
+            },
+        }
+        for r in rows
+    ]
+    return {
+        "object": "block",
+        "type": "table",
+        "table": {
+            "table_width": width,
+            "has_column_header": True,
+            "has_row_header": True,
+            "children": table_rows,
+        },
+    }
+
+
+def block_plain_text(blk: dict) -> str:
+    btype = blk.get("type")
+    if not btype or btype not in blk:
+        return ""
+    return "".join(t.get("plain_text", "") for t in blk[btype].get("rich_text", []))
+
+
+def replace_auto_segment_section(page_id: str, new_blocks: list[dict]) -> None:
+    children = []
+    cursor = None
+    while True:
+        q = f"?page_size=100{f'&start_cursor={cursor}' if cursor else ''}"
+        res = notion_request("GET", f"https://api.notion.com/v1/blocks/{page_id}/children{q}")
+        children.extend(res.get("results", []))
+        if not res.get("has_more"):
+            break
+        cursor = res.get("next_cursor")
+
+    start_idx = next((i for i, b in enumerate(children) if MARKER_START in block_plain_text(b)), None)
+    end_idx = next((i for i, b in enumerate(children) if MARKER_END in block_plain_text(b)), None)
+
+    if start_idx is not None and end_idx is not None and end_idx >= start_idx:
+        for b in children[start_idx : end_idx + 1]:
+            notion_request("DELETE", f"https://api.notion.com/v1/blocks/{b['id']}")
+            time.sleep(0.15)
+
+    for i in range(0, len(new_blocks), 80):
+        notion_request(
+            "PATCH",
+            f"https://api.notion.com/v1/blocks/{page_id}/children",
+            {"children": new_blocks[i : i + 80]},
+        )
+        time.sleep(0.25)
+
+
+def build_company_segment_section(
+    market: str, ticker: str, data: dict, source_label: str, val_status: str, pages_base: str
+) -> list[dict]:
+    periods = data["periods"]
+    unit = data.get("unit", "")
+    prefix = f"{market}_{ticker}"
+    ts_ver = datetime.now(KST).strftime("%Y%m%d%H%M")
+    palette = ["#e07a5f", "#81b29a", "#f2cc8f", "#60a5fa", "#c084fc"]
+
+    def chart_url(slug: str) -> str:
+        return f"{pages_base}/segments/{prefix}_{slug}.html?v={ts_ver}"
+
+    blocks: list[dict] = [
+        b_para(f"⚙️ 사업구조 자동분석 {MARKER_START}", color="gray", italic=True),
+        b_heading(2, "• 기업 개요"),
+        b_heading(3, "• 사업구조"),
+        b_para(data.get("business_summary", "")),
+    ]
+
+    # 전사 2단 차트: 좌(매출) / 우(영업이익·OPM)
+    render_tabbed_chart_html(
+        f"매출 ({unit})",
+        periods,
+        [{"label": "Rev", "values": data["total"]["revenue"], "unit": unit, "color": "#e07a5f"}],
+        SEG_DIR / f"{prefix}_total_rev.html",
+    )
+    op_tabs = [{"label": "OP", "values": data["total"]["op"], "unit": unit, "color": "#f2cc8f"}]
+    if any(v is not None for v in data["total"]["opm"]):
+        op_tabs.append({"label": "OPM", "values": data["total"]["opm"], "unit": "%", "color": "#81b29a"})
+    render_tabbed_chart_html(
+        f"영업이익 ({unit} / %)",
+        periods,
+        op_tabs,
+        SEG_DIR / f"{prefix}_total_op.html",
+    )
+    blocks.append(b_columns([[b_embed(chart_url("total_rev"))], [b_embed(chart_url("total_op"))]]))
+
+    # 대분류 + 세부 사업부 계층 렌더링
+    for idx, seg in enumerate(data.get("segments", [])):
+        col = palette[idx % len(palette)]
+        slug = f"seg_{idx}"
+        seg_tabs = [
+            {"label": "Rev", "values": seg["revenue"], "unit": unit, "color": col},
+            {"label": "비중", "values": seg["share"], "unit": "%", "color": "#94a3b8"},
+        ]
+        if any(v is not None for v in seg.get("op", [])):
+            seg_tabs.append({"label": "OP", "values": seg["op"], "unit": unit, "color": "#f2cc8f"})
+
+        render_tabbed_chart_html(f"{seg['name']} ({unit})", periods, seg_tabs, SEG_DIR / f"{prefix}_{slug}.html")
+        blocks.append(b_heading(3, seg["name"]))
+        blocks.append(b_embed(chart_url(slug)))
+        for b_txt in seg.get("bullets", [])[:4]:
+            blocks.append(b_bullet(b_txt))
+
+        subs = seg.get("sub_segments", [])
+        if len(subs) >= 2:
+            # 2개씩 끊어 2단 배치 (제논의 AI컨설팅 | 유지보수 구조)
+            for p_start in range(0, len(subs), 2):
+                pair = subs[p_start : p_start + 2]
+                if len(pair) == 2:
+                    col_blocks = []
+                    for j, sub in enumerate(pair):
+                        s_slug = f"seg_{idx}_sub_{p_start + j}"
+                        sub_tabs = [
+                            {"label": "Rev", "values": sub["revenue"], "unit": unit, "color": palette[(idx + j + 1) % len(palette)]},
+                            {"label": "비중", "values": sub["share"], "unit": "%", "color": "#94a3b8"},
+                        ]
+                        render_tabbed_chart_html(f"{sub['name']} ({unit})", periods, sub_tabs, SEG_DIR / f"{prefix}_{s_slug}.html")
+                        cell = [b_embed(chart_url(s_slug))] + [b_bullet(t) for t in sub.get("bullets", [])[:3]]
+                        col_blocks.append(cell)
+                    blocks.append(b_columns(col_blocks))
+                else:
+                    sub = pair[0]
+                    s_slug = f"seg_{idx}_sub_{p_start}"
+                    render_tabbed_chart_html(
+                        f"{sub['name']} ({unit})",
+                        periods,
+                        [
+                            {"label": "Rev", "values": sub["revenue"], "unit": unit, "color": col},
+                            {"label": "비중", "values": sub["share"], "unit": "%", "color": "#94a3b8"},
+                        ],
+                        SEG_DIR / f"{prefix}_{s_slug}.html",
+                    )
+                    blocks.append(b_embed(chart_url(s_slug)))
+                    for t in sub.get("bullets", [])[:3]:
+                        blocks.append(b_bullet(t))
+        elif len(subs) == 1:
+            sub = subs[0]
+            s_slug = f"seg_{idx}_sub_0"
+            render_tabbed_chart_html(
+                f"{sub['name']} ({unit})",
+                periods,
+                [
+                    {"label": "Rev", "values": sub["revenue"], "unit": unit, "color": col},
+                    {"label": "비중", "values": sub["share"], "unit": "%", "color": "#94a3b8"},
+                ],
+                SEG_DIR / f"{prefix}_{s_slug}.html",
+            )
+            blocks.append(b_embed(chart_url(s_slug)))
+            for t in sub.get("bullets", [])[:3]:
+                blocks.append(b_bullet(t))
+
+    # 원천 수치 검수용 토글 표
+    blocks.append({
+        "object": "block",
+        "type": "toggle",
+        "toggle": {
+            "rich_text": [{"type": "text", "text": {"content": f"📊 사업부별 원천 수치 표 ({val_status})"}}],
+            "children": [b_raw_table(periods, data)],
+        },
+    })
+    note_str = f" | 메모: {data.get('notes', '')}" if data.get("notes") else ""
+    blocks.append(
+        b_para(
+            f"자동 갱신: {datetime.now(KST).strftime('%Y-%m-%d %H:%M KST')} | 출처: {source_label}{note_str} {MARKER_END}",
+            color="gray",
+            italic=True,
+        )
+    )
+    return blocks
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Auto-build segment charts & business overview in Notion.")
+    parser.add_argument("--ticker", default="", help="특정 티커만 실행 (예: 005930 또는 NVDA). 비우면 Stage 필터 사용")
+    parser.add_argument("--stage", default="Research", help="티커 미지정 시 대상 Stage (기본: Research)")
+    args = parser.parse_args()
+
+    comp_db_id = clean_notion_id(COMPANIES_DB_ID)
+    fin_db_id = clean_notion_id(FINANCIALS_DB_ID)
+    pages_base = get_pages_base_url()
+    gemini_model = resolve_gemini_model()
+
+    companies = query_all_pages(comp_db_id)
+    target_ticker = args.ticker.strip().upper()
+    targets = []
+
+    for p in companies:
+        pr = p["properties"]
+        tk = get_text(pr, "Ticker").upper()
+        stg = get_text(pr, "Stage")
+        if target_ticker:
+            if tk == target_ticker or tk.zfill(6) == target_ticker.zfill(6):
+                targets.append(p)
+        else:
+            if stg == args.stage:
+                targets.append(p)
+
+    print(f"[INFO] Segment sync targets={len(targets)} | Model={gemini_model}")
+
+    for p in targets:
+        pid = p["id"]
+        pr = p["properties"]
+        name = get_text(pr, "Company")
+        market = get_text(pr, "Market").upper()
+        ticker = get_text(pr, "Ticker").strip()
+        filing_id = get_text(pr, "Filing_ID").strip()
+        currency = get_text(pr, "Currency").upper() or ("KRW" if market == "KR" else "USD")
+
+        if not filing_id or market not in ("KR", "US"):
+            print(f"[SKIP] {name}: Filing_ID or Market missing (먼저 sync_companies.py 실행 필요)")
+            continue
+
+        try:
+            print(f"[RUN] {name} ({market}:{ticker}) | Filing_ID={filing_id}")
+            if market == "KR":
+                filing_text, source_label = collect_kr_filing_context(filing_id)
+            else:
+                filing_text, source_label = collect_us_filing_context(filing_id)
+
+            anchor = fetch_company_financials_5y(fin_db_id, pid, currency)
+            raw_json = extract_segments_with_gemini(name, market, currency, filing_text, anchor, gemini_model)
+            norm_data, val_status = normalize_and_validate(raw_json)
+            blocks = build_company_segment_section(market, ticker, norm_data, source_label, val_status, pages_base)
+            replace_auto_segment_section(pid, blocks)
+            print(f"[OK] {name} | Segments={len(norm_data.get('segments', []))} | {val_status}")
+            time.sleep(0.5)
+        except Exception as e:
+            print(f"[ERROR] {name} ({ticker}): {e}")
+
+
+if __name__ == "__main__":
+    main()
