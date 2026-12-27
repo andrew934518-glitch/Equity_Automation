@@ -1,0 +1,98 @@
+name: Build / Refresh Excel Model
+
+on:
+  workflow_dispatch:
+    inputs:
+      market:
+        description: "시장 (KR / US)"
+        required: true
+        type: choice
+        options:
+          - KR
+          - US
+        default: KR
+      ticker:
+        description: "티커 (예: 005930 또는 NVDA)"
+        required: true
+        type: string
+      exchange:
+        description: "거래소 (자동 탐색은 AUTO)"
+        required: false
+        type: choice
+        options:
+          - AUTO
+          - KOSPI
+          - KOSDAQ
+          - NASDAQ
+          - NYSE
+        default: AUTO
+      company_name:
+        description: "종목명 (비워두면 자동 수집)"
+        required: false
+        type: string
+        default: ""
+      bm_type:
+        description: "BM 유형 (최초 생성 시에만 적용)"
+        required: false
+        type: choice
+        options:
+          - 제조·하드웨어
+          - 시클리컬
+          - 수주·프로젝트
+          - 구독형 SaaS
+          - 플랫폼
+          - 금융
+        default: 제조·하드웨어
+      reset_from_template:
+        description: "템플릿에서 새로 생성 (체크 해제 시 기존 추정치 유지하고 실적입력만 리프레시)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build_model:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Build or refresh Excel model
+        env:
+          DART_API_KEY: ${{ secrets.DART_API_KEY }}
+          SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+        run: |
+          RESET_FLAG=""
+          if [ "${{ inputs.reset_from_template }}" = "true" ]; then
+            RESET_FLAG="--reset"
+          fi
+          python update_model.py \
+            --market "${{ inputs.market }}" \
+            --ticker "${{ inputs.ticker }}" \
+            --exchange "${{ inputs.exchange }}" \
+            --name "${{ inputs.company_name }}" \
+            --bm_type "${{ inputs.bm_type }}" \
+            $RESET_FLAG
+
+      - name: Upload Excel artifact (원클릭 다운로드용)
+        uses: actions/upload-artifact@v4
+        with:
+          name: model-${{ inputs.market }}-${{ inputs.ticker }}
+          path: models/*.xlsx
+
+      - name: Commit and push updated model
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add models/
+          git diff --staged --quiet || (git commit -m "chore: update model ${{ inputs.market }}_${{ inputs.ticker }}" && git push)
