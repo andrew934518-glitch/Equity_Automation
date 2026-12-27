@@ -1,0 +1,1380 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>삼성전자 (005930) DS 4대 엔진 분기 정밀 모델</title>
+<script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; min-height: 100%;
+    background: #191919; color: #e5e7eb;
+    font-family: Inter, -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Malgun Gothic', sans-serif;
+  }
+  body { padding: 12px 14px 18px 14px; }
+  .wrap { display: flex; flex-direction: column; gap: 11px; max-width: 100%; }
+
+  /* Header */
+  .topbar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 8px; padding-bottom: 8px; border-bottom: 1px solid #2b2b2b;
+  }
+  .tb-left { display: flex; flex-direction: column; gap: 2px; }
+  .tb-title { font-size: 15px; font-weight: 800; color: #f8fafc; letter-spacing: -0.01em; }
+  .tb-sub { font-size: 11px; color: #9ca3af; }
+  .tb-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+
+  .btn {
+    background: #262626; color: #d1d5db; border: 1px solid #374151;
+    border-radius: 6px; padding: 4px 10px; font-size: 11px; font-weight: 600; cursor: pointer;
+    transition: all 0.12s ease;
+  }
+  .btn:hover { background: #323232; color: #fff; border-color: #6b7280; }
+  .btn.active { background: #1e3a5f; color: #93c5fd; border-color: #60a5fa; }
+  .btn.bull.active { background: #064e3b; color: #6ee7b7; border-color: #10b981; }
+  .btn.bear.active { background: #451a1a; color: #fca5a5; border-color: #ef4444; }
+  .btn.copy { background: #1d4ed8; color: #fff; border-color: #3b82f6; }
+  .btn.copy:hover { background: #2563eb; }
+
+  /* KPI Grid */
+  .kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+  @media (max-width: 760px) { .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .kpi {
+    background: #1e1e1e; border: 1px solid #2b2b2b; border-radius: 9px;
+    padding: 9px 12px; display: flex; flex-direction: column; gap: 3px;
+  }
+  .kpi-lbl { font-size: 10.5px; color: #9ca3af; font-weight: 600; }
+  .kpi-val { font-size: 16px; font-weight: 800; color: #f8fafc; }
+  .kpi-sub { font-size: 11px; color: #9ca3af; }
+  .pos { color: #34d399; font-weight: 700; }
+  .neg { color: #f87171; font-weight: 700; }
+  .sky { color: #93c5fd; font-weight: 700; }
+  .amber { color: #fbbf24; font-weight: 700; }
+  .mint { color: #6ee7b7; font-weight: 700; }
+  .muted { color: #9ca3af; }
+
+  /* Global Control Strip */
+  .ctrl-bar {
+    background: #1e1e1e; border: 1px solid #2b2b2b; border-radius: 9px;
+    padding: 8px 12px; display: flex; flex-wrap: wrap; align-items: center;
+    justify-content: space-between; gap: 10px;
+  }
+  .ctrl-group { display: flex; flex-wrap: wrap; align-items: center; gap: 11px; }
+  .ctrl-item { display: flex; align-items: center; gap: 5px; font-size: 11px; color: #cbd5e1; }
+  .ctrl-item label { color: #9ca3af; font-weight: 600; white-space: nowrap; }
+  .ctrl-item input, .ctrl-item select {
+    background: #141414; color: #f8fafc; border: 1px solid #374151;
+    border-radius: 5px; padding: 3px 6px; font-size: 11px; font-weight: 600;
+  }
+  .ctrl-item input[type="number"] { width: 68px; text-align: right; }
+  .ctrl-item input[type="range"] { width: 92px; padding: 0; accent-color: #60a5fa; }
+
+  /* Main Navigation Tabs */
+  .nav-tabs {
+    display: flex; flex-wrap: wrap; gap: 6px; border-bottom: 1px solid #2b2b2b; padding-bottom: 8px;
+  }
+  .nav-btn {
+    background: #1e1e1e; color: #9ca3af; border: 1px solid #2b2b2b;
+    border-radius: 7px; padding: 6px 13px; font-size: 12px; font-weight: 700; cursor: pointer;
+  }
+  .nav-btn:hover { color: #f3f4f6; border-color: #4b5563; }
+  .nav-btn.active { background: #1e3a5f; color: #e0f2fe; border-color: #60a5fa; }
+
+  .tab-pane { display: flex; flex-direction: column; gap: 11px; }
+  .hidden { display: none !important; }
+
+  /* Cards & Charts */
+  .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  @media (max-width: 780px) { .grid-2 { grid-template-columns: 1fr; } }
+  .card {
+    background: #1e1e1e; border: 1px solid #2b2b2b; border-radius: 9px;
+    padding: 10px 12px 8px 12px; display: flex; flex-direction: column; gap: 6px;
+  }
+  .card-hdr { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .card-title { font-size: 12.5px; font-weight: 700; color: #f3f4f6; }
+  .card-note { font-size: 10.5px; color: #9ca3af; }
+  .plot { width: 100%; height: 250px; }
+  .plot-sm { width: 100%; height: 220px; }
+
+  /* Sub-tabs inside Engine Model */
+  .eng-tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+  .eng-btn {
+    background: #161616; color: #9ca3af; border: 1px solid #303030;
+    border-radius: 6px; padding: 5px 11px; font-size: 11.5px; font-weight: 700; cursor: pointer;
+  }
+  .eng-btn.active { background: #262e3d; color: #93c5fd; border-color: #60a5fa; }
+  .formula-box {
+    background: #151922; border: 1px solid #293548; border-radius: 7px;
+    padding: 7px 11px; font-size: 11px; color: #cbd5e1;
+    display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; align-items: center;
+  }
+  .eq { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.8px; color: #93c5fd; }
+
+  /* Tables */
+  .tbl-wrap {
+    background: #1e1e1e; border: 1px solid #2b2b2b; border-radius: 9px;
+    padding: 9px 10px; overflow-x: auto;
+  }
+  table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+  th {
+    color: #9ca3af; font-weight: 600; text-align: right; padding: 5px 6px;
+    border-bottom: 1px solid #2f2f2f; white-space: nowrap; font-size: 10.5px;
+  }
+  th:first-child, td:first-child { text-align: left; }
+  td { padding: 5px 6px; border-bottom: 1px solid #252525; text-align: right; white-space: nowrap; }
+  tr.tot-row td {
+    border-top: 1.5px solid #3f3f46; border-bottom: none;
+    font-weight: 700; color: #f8fafc; background: #222328; padding-top: 7px;
+  }
+  tr.sub-hdr td {
+    background: #171920; color: #93c5fd; font-weight: 700; font-size: 11px; text-align: left;
+  }
+  .row-lbl { font-weight: 600; color: #e5e7eb; }
+  .row-sub { display: block; font-size: 9.5px; color: #9ca3af; font-weight: 400; }
+
+  .num-in {
+    width: 60px; background: #141414; color: #93c5fd; border: 1px solid #374151;
+    border-radius: 4px; padding: 2px 4px; font-size: 11px; text-align: right; font-weight: 600;
+  }
+  .num-in.amber-in { color: #fbbf24; }
+  .num-in.mint-in { color: #6ee7b7; }
+  .num-in:focus { outline: none; border-color: #60a5fa; color: #fff; }
+  .warn-banner {
+    background: #3f1d1d; border: 1px solid #ef4444; color: #fecaca;
+    border-radius: 7px; padding: 6px 10px; font-size: 11.5px; font-weight: 600;
+  }
+
+  /* Heatmap */
+  .hm-table th, .hm-table td { text-align: center; padding: 8px 10px; border: 1px solid #2b2b2b; }
+  .hm-cell { border-radius: 4px; font-weight: 700; }
+  .hm-base { outline: 2px solid #60a5fa; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <!-- Header -->
+  <div class="topbar">
+    <div class="tb-left">
+      <span class="tb-title">삼성전자 (005930) DS 4대 엔진 분기 정밀 모델</span>
+      <span class="tb-sub">기준: 2026.3Q누적 공시 확정(DS 352.4조 · 메모리 336.3조 · CAPEX 52.7조) + 26.4Q~28.4Q 9개 분기 추정 | 현재가 183,700원</span>
+    </div>
+    <div class="tb-actions">
+      <button class="btn active" id="pre-base" onclick="applyPreset('base')">기본 (Base)</button>
+      <button class="btn bull" id="pre-bull" onclick="applyPreset('bull')">HBM4 슈퍼사이클</button>
+      <button class="btn bear" id="pre-bear" onclick="applyPreset('bear')">메모리 피크아웃</button>
+      <button class="btn" onclick="exportJson()">JSON 백업</button>
+      <button class="btn" onclick="document.getElementById('json-file').click()">불러오기</button>
+      <input type="file" id="json-file" accept=".json" class="hidden" onchange="importJson(event)">
+      <button class="btn copy" id="copy-btn" onclick="copyToNotion()">📋 노션 표 복사</button>
+    </div>
+  </div>
+
+  <!-- KPI Summary -->
+  <div class="kpis">
+    <div class="kpi">
+      <div class="kpi-lbl" id="k1-lbl">내 목표주가 (Target Price)</div>
+      <div class="kpi-val" id="k1-val">-</div>
+      <div class="kpi-sub" id="k1-sub">-</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-lbl">전사 추정 EPS (26E / 27E / 28E)</div>
+      <div class="kpi-val" id="k2-val">-</div>
+      <div class="kpi-sub" id="k2-sub">-</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-lbl">DS 매출 · 영업이익 (27E 기준)</div>
+      <div class="kpi-val" id="k3-val">-</div>
+      <div class="kpi-sub" id="k3-sub">-</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-lbl">HBM 웨이퍼 점유 · DS 감가상각(27E)</div>
+      <div class="kpi-val" id="k4-val">-</div>
+      <div class="kpi-sub" id="k4-sub">-</div>
+    </div>
+  </div>
+
+  <!-- Global Macro & Valuation Controls -->
+  <div class="ctrl-bar">
+    <div class="ctrl-group">
+      <div class="ctrl-item">
+        <label>원/달러 환율</label>
+        <input type="range" id="sl-fx" min="1150" max="1600" step="10" oninput="onFxSlide(this.value)">
+        <input type="number" id="in-fx" step="10" oninput="onGlobalChange()">
+      </div>
+      <div class="ctrl-item">
+        <label>평가방식</label>
+        <select id="in-valmode" onchange="onGlobalChange()">
+          <option value="Fwd PER">Fwd PER</option>
+          <option value="Fwd PBR">Fwd PBR</option>
+        </select>
+      </div>
+      <div class="ctrl-item">
+        <label>기준연도</label>
+        <select id="in-basis" onchange="onGlobalChange()">
+          <option value="2026E">2026E (FY1)</option>
+          <option value="2027E">2027E (FY2)</option>
+        </select>
+      </div>
+      <div class="ctrl-item">
+        <label>적용배수(x)</label>
+        <input type="number" id="in-mult" step="0.5" oninput="onGlobalChange()">
+      </div>
+      <div class="ctrl-item">
+        <label>유효세율(%)</label>
+        <input type="number" id="in-tax" step="1" oninput="onGlobalChange()">
+      </div>
+      <div class="ctrl-item">
+        <label>내부거래(%)</label>
+        <input type="number" id="in-elim" step="0.5" oninput="onGlobalChange()">
+      </div>
+    </div>
+  </div>
+
+  <div id="wafer-warn" class="warn-banner hidden"></div>
+
+  <!-- Navigation Tabs -->
+  <div class="nav-tabs">
+    <button class="nav-btn active" id="nt-0" onclick="switchNav(0)">📊 분기·연간 대시보드</button>
+    <button class="nav-btn" id="nt-1" onclick="switchNav(1)">🔬 4대 엔진 분기 모델 (입력)</button>
+    <button class="nav-btn" id="nt-2" onclick="switchNav(2)">🏭 CAPEX · 웨이퍼 · 감가상각</button>
+    <button class="nav-btn" id="nt-3" onclick="switchNav(3)">🎯 2D 민감도 히트맵</button>
+  </div>
+
+  <!-- TAB 0: Dashboard -->
+  <div class="tab-pane" id="pane-0">
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-hdr">
+          <span class="card-title">DS 4대 엔진 분기별 매출 & DS OPM (26.4Q~28.4Q)</span>
+          <span class="card-note">조원 / % (QoQ 변곡점 추적)</span>
+        </div>
+        <div class="plot" id="plot-q-rev"></div>
+      </div>
+      <div class="card">
+        <div class="card-hdr">
+          <span class="card-title">DS 4대 엔진 분기별 영업이익 분해 (26.4Q~28.4Q)</span>
+          <span class="card-note">HBM · 범용DRAM · NAND · Foundry/LSI</span>
+        </div>
+        <div class="plot" id="plot-q-op"></div>
+      </div>
+    </div>
+
+    <div class="tbl-wrap">
+      <div class="card-hdr" style="margin-bottom:6px;">
+        <span class="card-title">연간 DS 4대 엔진 → 전사 연결 손익 & 밸류에이션 요약 (조원 / 원)</span>
+        <span class="card-note">2026E = 26.3Q누적 공시확정 + 26.4Q 추정 | 비DS(DX·SDC·Harman)는 아래 표에서 직접 조정</span>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>구분 (조원)</th>
+            <th>2025A (확정)</th>
+            <th>26.3Q누적</th>
+            <th class="sky">2026E</th>
+            <th class="sky">2027E</th>
+            <th class="sky">2028E</th>
+            <th>27E 비중 / 비고</th>
+          </tr>
+        </thead>
+        <tbody id="annual-summary-body"></tbody>
+      </table>
+    </div>
+
+    <div class="tbl-wrap">
+      <div class="card-hdr" style="margin-bottom:6px;">
+        <span class="card-title">비DS 사업부문 (DX · SDC · Harman) 연간 간편 가정</span>
+        <span class="card-note">전사 EPS 연결용 보조 입력</span>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>사업부문</th>
+            <th>2025A 매출</th>
+            <th>26E 성장%</th><th>26E OPM%</th>
+            <th>27E 성장%</th><th>27E OPM%</th>
+            <th>28E 성장%</th><th>28E OPM%</th>
+            <th>27E 매출 / OP</th>
+          </tr>
+        </thead>
+        <tbody id="nonds-body"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- TAB 1: 4 Engines Quarterly Inputs -->
+  <div class="tab-pane hidden" id="pane-1">
+    <div class="eng-tabs">
+      <button class="eng-btn active" id="eb-0" onclick="switchEngine(0)">① HBM (WSPM·수율·ASP)</button>
+      <button class="eng-btn" id="eb-1" onclick="switchEngine(1)">② 범용 DRAM (웨이퍼 제약·B/G·ASP)</button>
+      <button class="eng-btn" id="eb-2" onclick="switchEngine(2)">③ NAND Flash (B/G·ASP·가동률)</button>
+      <button class="eng-btn" id="eb-3" onclick="switchEngine(3)">④ Foundry · LSI (가동률·테슬라 계약)</button>
+    </div>
+
+    <div class="formula-box">
+      <span class="eq" id="eng-formula-eq">-</span>
+      <span class="card-note" id="eng-formula-note">-</span>
+    </div>
+
+    <div class="tbl-wrap">
+      <table>
+        <thead><tr id="eng-tbl-head"></tr></thead>
+        <tbody id="eng-tbl-body"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- TAB 2: CAPEX, Wafer & Depreciation -->
+  <div class="tab-pane hidden" id="pane-2">
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-hdr">
+          <span class="card-title">DRAM 웨이퍼 Capa 배분 (HBM vs 범용 DRAM, Die Penalty 반영)</span>
+          <span class="card-note">단위: K WSPM (월간 천장)</span>
+        </div>
+        <div class="plot-sm" id="plot-wafer"></div>
+      </div>
+      <div class="card">
+        <div class="card-hdr">
+          <span class="card-title">DS 분기 CAPEX → 4분기 시차 감가상각비 (5년 상각)</span>
+          <span class="card-note">26.1~3Q CAPEX 52.7조원 공시 반영 (조원)</span>
+        </div>
+        <div class="plot-sm" id="plot-capex"></div>
+      </div>
+    </div>
+
+    <div class="tbl-wrap">
+      <div class="card-hdr" style="margin-bottom:6px;">
+        <span class="card-title">분기별 DRAM 총 Capa(WSPM) & DS CAPEX 스케줄 입력</span>
+        <span class="card-note">CAPEX[t]는 4분기 후(t+4)부터 20개 분기에 걸쳐 감가상각비로 자동 유입됩니다.</span>
+      </div>
+      <table>
+        <thead><tr id="capex-tbl-head"></tr></thead>
+        <tbody id="capex-tbl-body"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- TAB 3: 2D Sensitivity Heatmap -->
+  <div class="tab-pane hidden" id="pane-3">
+    <div class="ctrl-bar">
+      <div class="ctrl-group">
+        <div class="ctrl-item">
+          <label>민감도 축 조합</label>
+          <select id="hm-mode" onchange="renderHeatmap()">
+            <option value="hbm_fdy">HBM ASP ($/GB 변화) × Foundry 가동률 (%p 변화)</option>
+            <option value="dram_fx">범용 DRAM ASP 변동 (%p) × 원/달러 환율 (원)</option>
+            <option value="mult_hbm">적용 배수 (x) × HBM 수율 (%p 변화)</option>
+          </select>
+        </div>
+        <div class="ctrl-item">
+          <label>표시 지표</label>
+          <select id="hm-metric" onchange="renderHeatmap()">
+            <option value="tp">목표주가 (현재가 대비 Upside%)</option>
+            <option value="ds_op27">2027E DS 영업이익 (조원)</option>
+            <option value="eps27">2027E 전사 EPS (원)</option>
+          </select>
+        </div>
+      </div>
+      <span class="card-note">파란 테두리 셀 = 현재 모델 기준값(Base)</span>
+    </div>
+
+    <div class="tbl-wrap">
+      <table class="hm-table" id="hm-table"></table>
+    </div>
+  </div>
+</div>
+
+<script>
+const STORAGE_KEY = "kr_005930_ds_deepdive_v1";
+const QUARTERS = ["26.4Q", "27.1Q", "27.2Q", "27.3Q", "27.4Q", "28.1Q", "28.2Q", "28.3Q", "28.4Q"];
+const BASE_PRICE = 183700;
+const SHARES = 5709.9e6; // 5,709.9백만주
+const LATEST_BPS = 92778; // 현재 PBR 1.98x 기준 BPS 역산
+const CONS = {
+  eps26: 47368,
+  eps27: 75226,
+  tp: 422389
+};
+
+// 2026.1~3Q 공시 확정 앵커 (조원)
+const YTD_26 = {
+  tot_rev: 500.6,
+  tot_op: 254.2,
+  ds_rev: 352.4,
+  mem_rev: 336.3,
+  fdy_rev: 16.1,
+  mem_op: 249.4,
+  fdy_op: -2.4,
+  ds_op: 247.0,
+  // 26.3Q누적 메모리 세부 추정 배분 (합계 336.3조 고정)
+  hbm_rev: 120.0,
+  dram_rev: 150.3,
+  nand_rev: 66.0,
+  hbm_op: 96.0,
+  dram_op: 118.4,
+  nand_op: 35.0,
+  // 26.1~3Q DS CAPEX 합계 52.7조 (분기별 16.5 / 17.5 / 18.7)
+  hist_capex_pre: [14.0, 16.5, 17.5, 18.7] // 25.4Q, 26.1Q, 26.2Q, 26.3Q
+};
+
+function makePresetState(mode) {
+  const isBull = mode === "bull";
+  const isBear = mode === "bear";
+
+  // 9개 분기 (26.4Q ~ 28.4Q)
+  const hbmWspm = isBull
+    ? [185, 205, 225, 245, 265, 280, 295, 310, 320]
+    : isBear
+      ? [175, 180, 185, 185, 190, 190, 195, 195, 200]
+      : [180, 195, 210, 225, 235, 245, 255, 260, 265];
+
+  const hbmYield = isBull
+    ? [76, 78, 80, 82, 83, 84, 85, 85, 86]
+    : isBear
+      ? [72, 71, 70, 72, 73, 74, 75, 76, 76]
+      : [75, 76, 78, 79, 80, 81, 82, 82, 83];
+
+  const hbmAsp = isBull
+    ? [30.0, 32.0, 34.0, 35.0, 36.0, 36.0, 35.5, 35.0, 34.5]
+    : isBear
+      ? [28.0, 25.5, 23.0, 21.0, 19.5, 18.5, 18.0, 17.5, 17.5]
+      : [29.5, 30.5, 31.5, 32.0, 31.5, 30.5, 29.5, 29.0, 28.5];
+
+  const dramAspQoQ = isBull
+    ? [6, 7, 5, 4, 2, 1, 0, -1, -1]
+    : isBear
+      ? [-2, -8, -10, -8, -6, -4, -2, 0, 1]
+      : [4, 4, 2, 1, -2, -3, -3, -2, -1];
+
+  const nandAspQoQ = isBull
+    ? [4, 5, 4, 3, 2, 1, 0, 0, -1]
+    : isBear
+      ? [-3, -7, -8, -6, -5, -3, -1, 0, 0]
+      : [2, 3, 2, 0, -2, -2, -2, -1, 0];
+
+  const fdyUtil = isBull
+    ? [68, 72, 76, 80, 83, 85, 87, 88, 89]
+    : isBear
+      ? [60, 58, 57, 58, 60, 62, 63, 64, 65]
+      : [65, 67, 70, 73, 76, 78, 80, 82, 83];
+
+  const teslaRevUsdB = isBull
+    ? [0.4, 0.7, 1.0, 1.3, 1.6, 1.8, 2.0, 2.1, 2.2]
+    : isBear
+      ? [0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]
+      : [0.3, 0.5, 0.8, 1.0, 1.2, 1.4, 1.6, 1.7, 1.8];
+
+  const dsCapex = isBull
+    ? [19.0, 20.0, 20.5, 21.0, 21.5, 19.5, 19.0, 18.5, 18.5]
+    : isBear
+      ? [16.5, 14.5, 13.5, 13.0, 12.5, 12.0, 12.0, 12.0, 12.0]
+      : [18.0, 18.5, 18.5, 19.0, 19.0, 17.5, 17.0, 16.5, 16.5];
+
+  return {
+    preset: mode,
+    fx: 1420,
+    valMode: "Fwd PER",
+    basisYr: "2026E",
+    mult: isBull ? 9.5 : (isBear ? 6.5 : 8.5),
+    taxPct: 22.0,
+    elimPct: -8.3,
+    // 물리·회계 상수
+    grossDiePerWafer: 650,
+    baseDepQ: 10.5,      // 26.3Q 기준 DS 분기 감가상각비 (조원)
+    retireDepQ: 0.55,    // 5년 경과 구설비 분기 상각 종료분 (조원)
+    totalDramWspm: [680, 695, 710, 725, 740, 750, 760, 770, 780],
+    dsCapexQ: dsCapex,
+    // ① HBM
+    hbm: {
+      wspm: hbmWspm,
+      yieldPct: hbmYield,
+      dieGb: [4.0, 4.0, 4.0, 4.0, 4.0, 4.5, 4.5, 4.5, 4.5], // 32Gb(4GB) HBM4 중심 -> 36Gb 전환
+      aspPerGb: hbmAsp,
+      varCostPerGb: [4.8, 4.9, 5.0, 5.0, 5.1, 5.2, 5.2, 5.1, 5.1] // 전공정+4nm 베이스다이+TSV 패키징
+    },
+    // ② 범용 DRAM (잔여 웨이퍼 자동 연동)
+    dram: {
+      baseQRevKrw: 52.0, // 26.3Q 기준 매출 (500K WSPM, FX 1420)
+      baseConvWspm: 500,
+      bitDensityQoQ: [3.5, 3.0, 3.0, 3.0, 2.5, 2.5, 2.5, 2.0, 2.0], // 선단공정(1b/1c) 밀도 상승
+      aspQoQ: dramAspQoQ,
+      varCostRatio: [21, 21, 21, 20.5, 20.5, 20, 20, 20, 20], // 웨이퍼가 -9% 반영 변동비율
+      invGainQ: [0.5, 0.3, 0.0, 0.0, -0.4, -0.5, -0.3, 0.0, 0.0] // 재고평가충당금 환입(+)/설정(-) 조원
+    },
+    // ③ NAND Flash
+    nand: {
+      baseQRevKrw: 23.0,
+      bgQoQ: [5, 4, 4, 4, 3, 3, 3, 3, 3],
+      aspQoQ: nandAspQoQ,
+      utilPct: [96, 97, 98, 98, 96, 94, 94, 95, 95],
+      varCostRatio: [34, 33, 33, 32, 32, 32, 31.5, 31.5, 31]
+    },
+    // ④ Foundry · LSI
+    fdy: {
+      capaK: [140, 145, 150, 155, 160, 165, 170, 175, 180], // 유효 선단·성숙 환산 월간 Capa (K)
+      utilPct: fdyUtil,
+      waferPriceKUsd: [11.5, 11.8, 12.2, 12.5, 12.8, 13.0, 13.2, 13.4, 13.5], // 평균 웨이퍼 단가 ($K)
+      teslaRevUsdB: teslaRevUsdB, // 테슬라 165.4억달러 위탁생산 분기 인식($B)
+      lsiRevKrw: [2.2, 2.3, 2.4, 2.5, 2.5, 2.6, 2.6, 2.7, 2.7], // System LSI 분기 매출 (조원)
+      varCostRatio: [46, 45, 44, 43, 42, 41, 40, 40, 39]
+    },
+    // 비DS 연간 간편 가정
+    nonDs: [
+      { name: "DX 부문", base25: 188.0, g: [6.0, 4.0, 3.0], opm: [7.5, 8.0, 8.0] },
+      { name: "SDC",     base25: 29.8,  g: [0.0, 5.0, 3.0], opm: [13.5, 14.5, 14.5] },
+      { name: "Harman",  base25: 15.8,  g: [7.5, 8.0, 5.0], opm: [9.8, 10.5, 10.5] }
+    ]
+  };
+}
+
+let STATE = makePresetState("base");
+try {
+  const saved = localStorage.getItem(STORAGE_KEY);
+  if (saved) {
+    const parsed = JSON.parse(saved);
+    if (parsed && parsed.hbm && parsed.dram && parsed.nand && parsed.fdy) {
+      STATE = { ...makePresetState("base"), ...parsed };
+    }
+  }
+} catch (e) {}
+
+let activeNav = 0;
+let activeEngine = 0;
+let lastModel = null;
+
+function saveState() {
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(STATE)); } catch (e) {}
+}
+
+function fmtT(v, digits = 1) {
+  if (v === null || v === undefined || !isFinite(v)) return "-";
+  return v.toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits });
+}
+function fmtWon(v) {
+  if (v === null || v === undefined || !isFinite(v)) return "-";
+  return Math.round(v).toLocaleString("en-US") + "원";
+}
+function fmtPct(v, signed = false) {
+  if (v === null || v === undefined || !isFinite(v)) return "-";
+  return (signed && v > 0 ? "+" : "") + v.toFixed(1) + "%";
+}
+
+// ---------------------------------------------------------------------------
+// Core Financial & Physical Engine (override parameter supported for 2D Heatmap)
+// ---------------------------------------------------------------------------
+function runModel(st, ov = {}) {
+  const fx = ov.fx ?? st.fx;
+  const fxRatio = fx / 1420.0;
+  const hbmAspDelta = ov.hbmAspDelta ?? 0;
+  const hbmYieldDelta = ov.hbmYieldDelta ?? 0;
+  const dramAspDelta = ov.dramAspDelta ?? 0;
+  const fdyUtilDelta = ov.fdyUtilDelta ?? 0;
+  const mult = ov.mult ?? st.mult;
+
+  const qRes = [];
+  const capexHist = [...YTD_26.hist_capex_pre, ...st.dsCapexQ]; // idx 0..3 = pre, idx 4..12 = 26.4Q..28.4Q
+  let curDep = st.baseDepQ;
+  let prevDramRevUsd = st.dram.baseQRevKrw / 1.42; // 10억달러 기준 환산 (조원/1.42 = $B*1000? 정확히: 조원*1000 / 1420 = $B)
+  // 단위 통일: 1조원 = 1e12 KRW. USD($B) = KRW(조원) * 1000 / FX
+  let dramBaseUnitIndex = 1.0; // 누적 밀도*ASP 지수
+  let nandRevUsdB = (st.nand.baseQRevKrw * 1000.0) / 1420.0;
+
+  let waferOverflowMsg = "";
+
+  for (let i = 0; i < 9; i++) {
+    // 1) 감가상각비 (4분기 전 CAPEX가 20분기에 걸쳐 유입)
+    const laggedCapex = capexHist[i]; // i=0 (26.4Q) -> capexHist[0] (25.4Q), i=1 (27.1Q) -> 26.1Q ...
+    curDep = Math.max(4.0, curDep + (laggedCapex / 20.0) - st.retireDepQ);
+
+    // 엔진별 감가상각 배분 (장치 비중: HBM 28%, ConvDRAM 26%, NAND 18%, Foundry 28%)
+    const depHbm = curDep * 0.28;
+    const depDram = curDep * 0.26;
+    const depNand = curDep * 0.18;
+    const depFdy = curDep * 0.28;
+
+    // 2) 웨이퍼 Capa 제약 (HBM Die Penalty로 범용 DRAM 웨이퍼 직접 잠식)
+    const totDramWspm = st.totalDramWspm[i];
+    const hbmWspm = st.hbm.wspm[i];
+    const convDramWspm = Math.max(0, totDramWspm - hbmWspm);
+    if (hbmWspm > totDramWspm && !waferOverflowMsg) {
+      waferOverflowMsg = `⚠️ ${QUARTERS[i]} HBM 투입 웨이퍼(${hbmWspm}K)가 전체 DRAM Capa(${totDramWspm}K)를 초과했습니다.`;
+    }
+
+    // ① HBM 물리 계산식
+    const hbmYield = Math.max(20, Math.min(98, st.hbm.yieldPct[i] + hbmYieldDelta));
+    const hbmAsp = Math.max(5, st.hbm.aspPerGb[i] + hbmAspDelta);
+    // 분기 유효 출하량(십억 GB = B GB): WSPM(천장) * 1000 * 3개월 * GrossDie * (Yield/100) * DieGB / 1e9
+    const hbmShipBGb = (hbmWspm * 1000.0 * 3.0 * st.grossDiePerWafer * (hbmYield / 100.0) * st.hbm.dieGb[i]) / 1e9;
+    const hbmRevUsdB = hbmShipBGb * hbmAsp;
+    const hbmRev = (hbmRevUsdB * fx) / 1000.0; // 조원
+    const hbmVarCost = (hbmShipBGb * st.hbm.varCostPerGb[i] * fx) / 1000.0;
+    const hbmFixed = depHbm + 1.8; // R&D·팹 간접고정비
+    const hbmOp = hbmRev - hbmVarCost - hbmFixed;
+
+    // ② 범용 DRAM (웨이퍼 잔여 Capa * 누적 밀도/ASP 지수 * 환율)
+    const dBit = 1.0 + (st.dram.bitDensityQoQ[i] / 100.0);
+    const dAsp = 1.0 + ((st.dram.aspQoQ[i] + dramAspDelta) / 100.0);
+    dramBaseUnitIndex = dramBaseUnitIndex * dBit * dAsp;
+    const waferScale = convDramWspm / Math.max(1, st.dram.baseConvWspm);
+    const dramRev = Math.max(0, st.dram.baseQRevKrw * waferScale * dramBaseUnitIndex * fxRatio);
+    const dramVarCost = dramRev * (st.dram.varCostRatio[i] / 100.0);
+    const dramFixed = depDram + 1.6;
+    const dramOp = dramRev - dramVarCost - dramFixed + st.dram.invGainQ[i];
+
+    // ③ NAND Flash
+    const nBg = 1.0 + (st.nand.bgQoQ[i] / 100.0);
+    const nAsp = 1.0 + (st.nand.aspQoQ[i] / 100.0);
+    const nUtilRatio = st.nand.utilPct[i] / 96.0;
+    nandRevUsdB = Math.max(0, nandRevUsdB * nBg * nAsp);
+    const nandRev = (nandRevUsdB * fx) / 1000.0 * Math.min(1.05, Math.max(0.7, nUtilRatio));
+    const nandVarCost = nandRev * (st.nand.varCostRatio[i] / 100.0);
+    const nandFixed = depNand + 1.5;
+    const nandOp = nandRev - nandVarCost - nandFixed;
+
+    // ④ Foundry · LSI
+    const fUtil = Math.max(30, Math.min(100, st.fdy.utilPct[i] + fdyUtilDelta));
+    // 월간 Capa(천장) * 3개월 * 가동률 * 단가($K) / 1e6 = $B
+    const fdyCoreUsdB = (st.fdy.capaK[i] * 1000.0 * 3.0 * (fUtil / 100.0) * (st.fdy.waferPriceKUsd[i] * 1000.0)) / 1e9;
+    const fdyCoreKrw = (fdyCoreUsdB * fx) / 1000.0;
+    const teslaKrw = (st.fdy.teslaRevUsdB[i] * fx) / 1000.0;
+    const fdyRev = fdyCoreKrw + teslaKrw + st.fdy.lsiRevKrw[i];
+    const fdyVarCost = fdyRev * (st.fdy.varCostRatio[i] / 100.0);
+    const fdyFixed = depFdy + 1.9; // 선단 2nm/3nm R&D + 팹 고정비
+    const fdyOp = fdyRev - fdyVarCost - fdyFixed;
+
+    const dsRev = hbmRev + dramRev + nandRev + fdyRev;
+    const dsOp = hbmOp + dramOp + nandOp + fdyOp;
+    const dsOpm = dsRev > 0 ? (dsOp / dsRev) * 100.0 : 0;
+
+    qRes.push({
+      q: QUARTERS[i],
+      totDramWspm, hbmWspm, convDramWspm,
+      capex: st.dsCapexQ[i], dep: curDep,
+      hbmShipBGb,
+      hbmRev, hbmOp, hbmOpm: hbmRev > 0 ? (hbmOp / hbmRev) * 100 : 0,
+      dramRev, dramOp, dramOpm: dramRev > 0 ? (dramOp / dramRev) * 100 : 0,
+      nandRev, nandOp, nandOpm: nandRev > 0 ? (nandOp / nandRev) * 100 : 0,
+      fdyRev, fdyOp, fdyOpm: fdyRev > 0 ? (fdyOp / fdyRev) * 100 : 0,
+      dsRev, dsOp, dsOpm
+    });
+  }
+
+  // 연간 집계 (2026E = YTD + 26.4Q, 2027E = idx 1..4, 2028E = idx 5..8)
+  const sumField = (arr, fn) => arr.reduce((a, x) => a + fn(x), 0);
+  const q27 = qRes.slice(1, 5);
+  const q28 = qRes.slice(5, 9);
+
+  const dsAnn = {
+    "2026E": {
+      hbmRev: YTD_26.hbm_rev + qRes[0].hbmRev,
+      dramRev: YTD_26.dram_rev + qRes[0].dramRev,
+      nandRev: YTD_26.nand_rev + qRes[0].nandRev,
+      fdyRev: YTD_26.fdy_rev + qRes[0].fdyRev,
+      hbmOp: YTD_26.hbm_op + qRes[0].hbmOp,
+      dramOp: YTD_26.dram_op + qRes[0].dramOp,
+      nandOp: YTD_26.nand_op + qRes[0].nandOp,
+      fdyOp: YTD_26.fdy_op + qRes[0].fdyOp,
+      dsRev: YTD_26.ds_rev + qRes[0].dsRev,
+      dsOp: YTD_26.ds_op + qRes[0].dsOp,
+      capex: 52.7 + qRes[0].capex,
+      dep: 31.0 + qRes[0].dep
+    },
+    "2027E": {
+      hbmRev: sumField(q27, x => x.hbmRev),
+      dramRev: sumField(q27, x => x.dramRev),
+      nandRev: sumField(q27, x => x.nandRev),
+      fdyRev: sumField(q27, x => x.fdyRev),
+      hbmOp: sumField(q27, x => x.hbmOp),
+      dramOp: sumField(q27, x => x.dramOp),
+      nandOp: sumField(q27, x => x.nandOp),
+      fdyOp: sumField(q27, x => x.fdyOp),
+      dsRev: sumField(q27, x => x.dsRev),
+      dsOp: sumField(q27, x => x.dsOp),
+      capex: sumField(q27, x => x.capex),
+      dep: sumField(q27, x => x.dep)
+    },
+    "2028E": {
+      hbmRev: sumField(q28, x => x.hbmRev),
+      dramRev: sumField(q28, x => x.dramRev),
+      nandRev: sumField(q28, x => x.nandRev),
+      fdyRev: sumField(q28, x => x.fdyRev),
+      hbmOp: sumField(q28, x => x.hbmOp),
+      dramOp: sumField(q28, x => x.dramOp),
+      nandOp: sumField(q28, x => x.nandOp),
+      fdyOp: sumField(q28, x => x.fdyOp),
+      dsRev: sumField(q28, x => x.dsRev),
+      dsOp: sumField(q28, x => x.dsOp),
+      capex: sumField(q28, x => x.capex),
+      dep: sumField(q28, x => x.dep)
+    }
+  };
+
+  // 비DS 연간 계산
+  const nonDsProj = st.nonDs.map(s => {
+    const r26 = s.base25 * (1 + s.g[0] / 100);
+    const r27 = r26 * (1 + s.g[1] / 100);
+    const r28 = r27 * (1 + s.g[2] / 100);
+    return {
+      name: s.name,
+      rev: { "2026E": r26, "2027E": r27, "2028E": r28 },
+      op: {
+        "2026E": r26 * (s.opm[0] / 100),
+        "2027E": r27 * (s.opm[1] / 100),
+        "2028E": r28 * (s.opm[2] / 100)
+      }
+    };
+  });
+
+  const elimMult = 1 + (st.elimPct / 100);
+  const taxKeep = 1 - (st.taxPct / 100);
+  const yrs = ["2026E", "2027E", "2028E"];
+  const totAnn = {};
+  let curBps = LATEST_BPS;
+
+  yrs.forEach(yr => {
+    const nonRev = nonDsProj.reduce((a, s) => a + s.rev[yr], 0);
+    const nonOp = nonDsProj.reduce((a, s) => a + s.op[yr], 0);
+    const totRev = (dsAnn[yr].dsRev + nonRev) * elimMult;
+    const totOp = dsAnn[yr].dsOp + nonOp;
+    const totNi = totOp > 0 ? totOp * taxKeep : totOp;
+    const eps = (totNi * 1e12) / SHARES;
+    curBps = curBps + eps * 0.75;
+    totAnn[yr] = {
+      rev: totRev,
+      op: totOp,
+      opm: totRev > 0 ? (totOp / totRev) * 100 : 0,
+      ni: totNi,
+      eps,
+      bps: curBps,
+      nonRev, nonOp
+    };
+  });
+
+  const basis = totAnn[st.basisYr] || totAnn["2026E"];
+  const valMetric = st.valMode === "Fwd PBR" ? basis.bps : basis.eps;
+  const tp = valMetric > 0 ? valMetric * mult : 0;
+  const upside = ((tp - BASE_PRICE) / BASE_PRICE) * 100;
+  const consRef = st.basisYr === "2027E" ? CONS.eps27 : CONS.eps26;
+  const consGap = ((basis.eps - consRef) / consRef) * 100;
+
+  return { qRes, dsAnn, nonDsProj, totAnn, tp, upside, consGap, waferOverflowMsg };
+}
+
+// ---------------------------------------------------------------------------
+// UI Controls & Presets
+// ---------------------------------------------------------------------------
+function syncGlobalControls() {
+  document.getElementById("sl-fx").value = STATE.fx;
+  document.getElementById("in-fx").value = STATE.fx;
+  document.getElementById("in-valmode").value = STATE.valMode;
+  document.getElementById("in-basis").value = STATE.basisYr;
+  document.getElementById("in-mult").value = STATE.mult;
+  document.getElementById("in-mult").step = STATE.valMode === "Fwd PBR" ? "0.1" : "0.5";
+  document.getElementById("in-tax").value = STATE.taxPct;
+  document.getElementById("in-elim").value = STATE.elimPct;
+
+  ["base", "bull", "bear"].forEach(m => {
+    document.getElementById("pre-" + m).classList.toggle("active", STATE.preset === m);
+  });
+}
+
+function onFxSlide(val) {
+  STATE.fx = Number(val);
+  document.getElementById("in-fx").value = STATE.fx;
+  STATE.preset = "custom";
+  saveState();
+  syncGlobalControls();
+  updateAll();
+}
+
+function onGlobalChange() {
+  const fx = parseFloat(document.getElementById("in-fx").value);
+  const mult = parseFloat(document.getElementById("in-mult").value);
+  const tax = parseFloat(document.getElementById("in-tax").value);
+  const elim = parseFloat(document.getElementById("in-elim").value);
+  if (isFinite(fx) && fx >= 900) STATE.fx = fx;
+  STATE.valMode = document.getElementById("in-valmode").value;
+  STATE.basisYr = document.getElementById("in-basis").value;
+  if (isFinite(mult) && mult > 0) STATE.mult = mult;
+  if (isFinite(tax)) STATE.taxPct = tax;
+  if (isFinite(elim)) STATE.elimPct = elim;
+  STATE.preset = "custom";
+  saveState();
+  syncGlobalControls();
+  updateAll();
+}
+
+function applyPreset(mode) {
+  STATE = makePresetState(mode);
+  saveState();
+  syncGlobalControls();
+  renderNonDsTable();
+  renderEngineTable();
+  renderCapexTable();
+  updateAll();
+}
+
+function switchNav(idx) {
+  activeNav = idx;
+  [0, 1, 2, 3].forEach(i => {
+    document.getElementById("nt-" + i).classList.toggle("active", i === idx);
+    document.getElementById("pane-" + i).classList.toggle("hidden", i !== idx);
+  });
+  if (idx === 0) renderDashboardCharts();
+  if (idx === 2) renderCapexCharts();
+  if (idx === 3) renderHeatmap();
+  setTimeout(() => {
+    ["plot-q-rev", "plot-q-op", "plot-wafer", "plot-capex"].forEach(id => {
+      const el = document.getElementById(id);
+      if (el && el.offsetParent !== null) Plotly.Plots.resize(el);
+    });
+  }, 40);
+}
+
+function switchEngine(idx) {
+  activeEngine = idx;
+  [0, 1, 2, 3].forEach(i => document.getElementById("eb-" + i).classList.toggle("active", i === idx));
+  renderEngineTable();
+  updateEngineOutputs();
+}
+
+// ---------------------------------------------------------------------------
+// Table Builders
+// ---------------------------------------------------------------------------
+function renderNonDsTable() {
+  document.getElementById("nonds-body").innerHTML = STATE.nonDs.map((s, si) => `
+    <tr>
+      <td class="row-lbl">${s.name}</td>
+      <td class="muted">${fmtT(s.base25)}</td>
+      <td><input class="num-in" type="number" step="0.5" value="${s.g[0]}" oninput="onNonDsIn(${si},'g',0,this.value)"></td>
+      <td><input class="num-in mint-in" type="number" step="0.5" value="${s.opm[0]}" oninput="onNonDsIn(${si},'opm',0,this.value)"></td>
+      <td><input class="num-in" type="number" step="0.5" value="${s.g[1]}" oninput="onNonDsIn(${si},'g',1,this.value)"></td>
+      <td><input class="num-in mint-in" type="number" step="0.5" value="${s.opm[1]}" oninput="onNonDsIn(${si},'opm',1,this.value)"></td>
+      <td><input class="num-in" type="number" step="0.5" value="${s.g[2]}" oninput="onNonDsIn(${si},'g',2,this.value)"></td>
+      <td><input class="num-in mint-in" type="number" step="0.5" value="${s.opm[2]}" oninput="onNonDsIn(${si},'opm',2,this.value)"></td>
+      <td id="nonds-out-${si}">-</td>
+    </tr>
+  `).join("");
+}
+
+function onNonDsIn(si, key, yi, val) {
+  const n = parseFloat(val);
+  STATE.nonDs[si][key][yi] = isFinite(n) ? n : 0;
+  STATE.preset = "custom";
+  saveState();
+  updateAll();
+}
+
+function renderEngineTable() {
+  const head = "<th>항목 (9개 분기 추정)</th>" + QUARTERS.map(q => `<th>${q}</th>`).join("");
+  document.getElementById("eng-tbl-head").innerHTML = head;
+
+  const eqEl = document.getElementById("eng-formula-eq");
+  const noteEl = document.getElementById("eng-formula-note");
+  let rows = "";
+
+  const inputRow = (label, sub, path, field, step, cls = "") => {
+    const arr = STATE[path][field];
+    return `<tr>
+      <td class="row-lbl">${label}${sub ? `<span class="row-sub">${sub}</span>` : ""}</td>
+      ${arr.map((v, i) => `<td><input class="num-in ${cls}" type="number" step="${step}" value="${v}" oninput="onEngIn('${path}','${field}',${i},this.value)"></td>`).join("")}
+    </tr>`;
+  };
+  const outRow = (label, idPrefix, bold = false) => `
+    <tr class="${bold ? 'tot-row' : ''}">
+      <td class="row-lbl">${label}</td>
+      ${QUARTERS.map((_, i) => `<td id="${idPrefix}-${i}">-</td>`).join("")}
+    </tr>`;
+
+  if (activeEngine === 0) {
+    eqEl.textContent = "HBM 매출 = WSPM × 3개월 × GrossDie(650) × 수율% × Die용량(GB) × ASP($/GB) × 환율";
+    noteEl.textContent = "HBM WSPM을 늘리면 전체 DRAM Capa에서 범용 DRAM 웨이퍼가 자동 차감(Die Penalty)됩니다.";
+    rows = [
+      inputRow("HBM 투입 웨이퍼 (K WSPM)", "월간 투입량 (천장)", "hbm", "wspm", 5),
+      inputRow("HBM 종합 수율 (%)", "KGSD·적층 수율", "hbm", "yieldPct", 1, "mint-in"),
+      inputRow("Die 용량 (GB/Die)", "32Gb HBM4 = 4.0GB", "hbm", "dieGb", 0.5),
+      inputRow("HBM ASP ($/GB)", "장기계약 단가", "hbm", "aspPerGb", 0.5, "mint-in"),
+      inputRow("HBM 변동원가 ($/GB)", "1c전공정+4nm베이스다이+TSV", "hbm", "varCostPerGb", 0.2, "amber-in"),
+      outRow("산출: 분기 유효 출하량 (십억 GB)", "eo-ship"),
+      outRow("산출: HBM 분기 매출 (조원)", "eo-rev", true),
+      outRow("산출: HBM 분기 영업이익 (조원 / OPM)", "eo-op", true)
+    ].join("");
+  } else if (activeEngine === 1) {
+    eqEl.textContent = "범용 DRAM 매출 = 기준매출 × (잔여웨이퍼/500K) × 누적(1+밀도성장)(1+ASP변동) × (환율/1420)";
+    noteEl.textContent = "잔여 웨이퍼 = 전체 DRAM Capa − HBM 투입 웨이퍼 (CAPEX·웨이퍼 탭에서 총 Capa 조정)";
+    rows = [
+      outRow("연동: 범용 DRAM 배정 웨이퍼 (K WSPM)", "eo-wspm"),
+      inputRow("선단공정 Bit 밀도 성장 (QoQ %)", "1b/1c 전환에 따른 웨이퍼당 비트 증가", "dram", "bitDensityQoQ", 0.5),
+      inputRow("범용 DRAM USD ASP 변동 (QoQ %)", "DDR5 · LPDDR5X 계약가", "dram", "aspQoQ", 1, "mint-in"),
+      inputRow("변동원가율 (%)", "웨이퍼·케미컬·후공정 변동비", "dram", "varCostRatio", 0.5, "amber-in"),
+      inputRow("재고평가손익 (조원)", "환입(+) / 충당금 설정(-)", "dram", "invGainQ", 0.2, "amber-in"),
+      outRow("산출: 범용 DRAM 분기 매출 (조원)", "eo-rev", true),
+      outRow("산출: 범용 DRAM 분기 영업이익 (조원 / OPM)", "eo-op", true)
+    ].join("");
+  } else if (activeEngine === 2) {
+    eqEl.textContent = "NAND 매출 = 전기(USD) × (1+B/G%) × (1+ASP%) × 환율 × 가동률계수";
+    noteEl.textContent = "서버향 eSSD(PM1763) 믹스 확대 및 V8/V9 전환에 따른 고정비 희석 효과 반영";
+    rows = [
+      inputRow("NAND Bit Growth (QoQ %)", "출하량 증가율", "nand", "bgQoQ", 1),
+      inputRow("NAND USD ASP 변동 (QoQ %)", "eSSD · UFS 블렌디드 판가", "nand", "aspQoQ", 1, "mint-in"),
+      inputRow("NAND 라인 가동률 (%)", "평균 가동률", "nand", "utilPct", 1),
+      inputRow("변동원가율 (%)", "매출 대비 변동원가", "nand", "varCostRatio", 0.5, "amber-in"),
+      outRow("산출: NAND 분기 매출 (조원)", "eo-rev", true),
+      outRow("산출: NAND 분기 영업이익 (조원 / OPM)", "eo-op", true)
+    ].join("");
+  } else {
+    eqEl.textContent = "Foundry·LSI 매출 = (유효Capa × 3개월 × 가동률 × 웨이퍼단가 + 테슬라계약) × 환율 + LSI";
+    noteEl.textContent = "테슬라 165.4억 달러 위탁생산 계약의 분기별 램프업 및 가동률 75~80% BEP 돌파 시점 추적";
+    rows = [
+      inputRow("Foundry 유효 Capa (K WSPM)", "월간 환산 기준", "fdy", "capaK", 5),
+      inputRow("Foundry 평균 가동률 (%)", "BEP 약 75~78%", "fdy", "utilPct", 1, "mint-in"),
+      inputRow("평균 웨이퍼 단가 ($K/장)", "2nm/3nm/4nm 블렌디드", "fdy", "waferPriceKUsd", 0.2),
+      inputRow("테슬라 대형계약 분기 매출 ($B)", "165.4억달러 계약 램프업", "fdy", "teslaRevUsdB", 0.1, "mint-in"),
+      inputRow("System LSI 분기 매출 (조원)", "Exynos · CIS · DDI", "fdy", "lsiRevKrw", 0.1),
+      inputRow("변동원가율 (%)", "웨이퍼·마스크·재료 변동비", "fdy", "varCostRatio", 1, "amber-in"),
+      outRow("산출: Foundry·LSI 분기 매출 (조원)", "eo-rev", true),
+      outRow("산출: Foundry·LSI 분기 영업이익 (조원 / OPM)", "eo-op", true)
+    ].join("");
+  }
+  document.getElementById("eng-tbl-body").innerHTML = rows;
+}
+
+function onEngIn(path, field, qIdx, val) {
+  const n = parseFloat(val);
+  STATE[path][field][qIdx] = isFinite(n) ? n : 0;
+  STATE.preset = "custom";
+  saveState();
+  syncGlobalControls();
+  updateAll();
+}
+
+function renderCapexTable() {
+  document.getElementById("capex-tbl-head").innerHTML =
+    "<th>항목</th>" + QUARTERS.map(q => `<th>${q}</th>`).join("");
+  document.getElementById("capex-tbl-body").innerHTML = `
+    <tr>
+      <td class="row-lbl">전체 DRAM 월간 Capa (K WSPM)</td>
+      ${STATE.totalDramWspm.map((v, i) => `<td><input class="num-in" type="number" step="5" value="${v}" oninput="onCapexArrIn('totalDramWspm',${i},this.value)"></td>`).join("")}
+    </tr>
+    <tr>
+      <td class="row-lbl">DS 분기 CAPEX 집행 (조원)</td>
+      ${STATE.dsCapexQ.map((v, i) => `<td><input class="num-in amber-in" type="number" step="0.5" value="${v}" oninput="onCapexArrIn('dsCapexQ',${i},this.value)"></td>`).join("")}
+    </tr>
+    <tr>
+      <td class="row-lbl muted">연동: 범용 DRAM 잔여 웨이퍼 (K WSPM)</td>
+      ${QUARTERS.map((_, i) => `<td id="cx-conv-${i}" class="muted">-</td>`).join("")}
+    </tr>
+    <tr class="tot-row">
+      <td>산출: DS 분기 감가상각비 (4Q 시차, 조원)</td>
+      ${QUARTERS.map((_, i) => `<td id="cx-dep-${i}">-</td>`).join("")}
+    </tr>
+  `;
+}
+
+function onCapexArrIn(key, idx, val) {
+  const n = parseFloat(val);
+  STATE[key][idx] = isFinite(n) && n >= 0 ? n : 0;
+  STATE.preset = "custom";
+  saveState();
+  syncGlobalControls();
+  updateAll();
+}
+
+// ---------------------------------------------------------------------------
+// Update All Outputs & Charts
+// ---------------------------------------------------------------------------
+function updateAll() {
+  lastModel = runModel(STATE);
+  const m = lastModel;
+
+  // Wafer warning
+  const warnEl = document.getElementById("wafer-warn");
+  if (m.waferOverflowMsg) {
+    warnEl.textContent = m.waferOverflowMsg;
+    warnEl.classList.remove("hidden");
+  } else {
+    warnEl.classList.add("hidden");
+  }
+
+  // KPIs
+  document.getElementById("k1-lbl").textContent = `내 목표주가 (${STATE.basisYr} ${STATE.valMode} ${STATE.mult}x)`;
+  document.getElementById("k1-val").textContent = fmtWon(m.tp);
+  document.getElementById("k1-sub").innerHTML =
+    `현재가 대비 <span class="${m.upside >= 0 ? 'pos' : 'neg'}">${fmtPct(m.upside, true)}</span> · 컨센 TP ${fmtWon(CONS.tp)}`;
+
+  document.getElementById("k2-val").textContent =
+    `${Math.round(m.totAnn["2026E"].eps).toLocaleString()} / ${Math.round(m.totAnn["2027E"].eps).toLocaleString()} / ${Math.round(m.totAnn["2028E"].eps).toLocaleString()}원`;
+  document.getElementById("k2-sub").innerHTML =
+    `${STATE.basisYr} 컨센 대비 <span class="${m.consGap >= 0 ? 'pos' : 'neg'}">${fmtPct(m.consGap, true)}</span> (컨센 26E ${CONS.eps26.toLocaleString()} / 27E ${CONS.eps27.toLocaleString()})`;
+
+  const ds27 = m.dsAnn["2027E"];
+  const ds27Opm = ds27.dsRev > 0 ? (ds27.dsOp / ds27.dsRev) * 100 : 0;
+  document.getElementById("k3-val").textContent = `${fmtT(ds27.dsRev)}조 / ${fmtT(ds27.dsOp)}조`;
+  document.getElementById("k3-sub").textContent =
+    `27E DS OPM ${ds27Opm.toFixed(1)}% (HBM OP ${fmtT(ds27.hbmOp)}조 · Foundry ${fmtT(ds27.fdyOp)}조)`;
+
+  const hbmShare27 = (STATE.hbm.wspm[4] / Math.max(1, STATE.totalDramWspm[4])) * 100;
+  document.getElementById("k4-val").textContent = `${hbmShare27.toFixed(1)}% / ${fmtT(ds27.dep)}조`;
+  document.getElementById("k4-sub").textContent =
+    `27.4Q HBM ${STATE.hbm.wspm[4]}K / 총 ${STATE.totalDramWspm[4]}K WSPM · 27E DS CAPEX ${fmtT(ds27.capex)}조`;
+
+  // Annual Summary Table
+  const d26 = m.dsAnn["2026E"], d27 = m.dsAnn["2027E"], d28 = m.dsAnn["2028E"];
+  const t26 = m.totAnn["2026E"], t27 = m.totAnn["2027E"], t28 = m.totAnn["2028E"];
+  const share27 = v => d27.dsRev > 0 ? `${(v / d27.dsRev * 100).toFixed(1)}%` : "-";
+  const opmStr = (op, rev) => rev > 0 ? `${(op / rev * 100).toFixed(1)}%` : "-";
+
+  document.getElementById("annual-summary-body").innerHTML = `
+    <tr class="sub-hdr"><td colspan="7">▸ DS 부문 4대 엔진 분해 (매출 / 영업이익)</td></tr>
+    <tr>
+      <td class="row-lbl">① HBM 매출 (OP)</td>
+      <td class="muted">-</td><td class="muted">${fmtT(YTD_26.hbm_rev)} (${fmtT(YTD_26.hbm_op)})</td>
+      <td>${fmtT(d26.hbmRev)} <span class="muted">(${fmtT(d26.hbmOp)})</span></td>
+      <td class="sky">${fmtT(d27.hbmRev)} (${fmtT(d27.hbmOp)})</td>
+      <td>${fmtT(d28.hbmRev)} <span class="muted">(${fmtT(d28.hbmOp)})</span></td>
+      <td>DS내 ${share27(d27.hbmRev)} · OPM ${opmStr(d27.hbmOp, d27.hbmRev)}</td>
+    </tr>
+    <tr>
+      <td class="row-lbl">② 범용 DRAM 매출 (OP)</td>
+      <td class="muted">-</td><td class="muted">${fmtT(YTD_26.dram_rev)} (${fmtT(YTD_26.dram_op)})</td>
+      <td>${fmtT(d26.dramRev)} <span class="muted">(${fmtT(d26.dramOp)})</span></td>
+      <td class="sky">${fmtT(d27.dramRev)} (${fmtT(d27.dramOp)})</td>
+      <td>${fmtT(d28.dramRev)} <span class="muted">(${fmtT(d28.dramOp)})</span></td>
+      <td>DS내 ${share27(d27.dramRev)} · OPM ${opmStr(d27.dramOp, d27.dramRev)}</td>
+    </tr>
+    <tr>
+      <td class="row-lbl">③ NAND Flash 매출 (OP)</td>
+      <td class="muted">-</td><td class="muted">${fmtT(YTD_26.nand_rev)} (${fmtT(YTD_26.nand_op)})</td>
+      <td>${fmtT(d26.nandRev)} <span class="muted">(${fmtT(d26.nandOp)})</span></td>
+      <td class="sky">${fmtT(d27.nandRev)} (${fmtT(d27.nandOp)})</td>
+      <td>${fmtT(d28.nandRev)} <span class="muted">(${fmtT(d28.nandOp)})</span></td>
+      <td>DS내 ${share27(d27.nandRev)} · OPM ${opmStr(d27.nandOp, d27.nandRev)}</td>
+    </tr>
+    <tr>
+      <td class="row-lbl">④ Foundry · LSI 매출 (OP)</td>
+      <td class="muted">26.0 (-)</td><td class="muted">${fmtT(YTD_26.fdy_rev)} (${fmtT(YTD_26.fdy_op)})</td>
+      <td>${fmtT(d26.fdyRev)} <span class="${d26.fdyOp >= 0 ? 'pos' : 'neg'}">(${fmtT(d26.fdyOp)})</span></td>
+      <td class="sky">${fmtT(d27.fdyRev)} <span class="${d27.fdyOp >= 0 ? 'pos' : 'neg'}">(${fmtT(d27.fdyOp)})</span></td>
+      <td>${fmtT(d28.fdyRev)} <span class="${d28.fdyOp >= 0 ? 'pos' : 'neg'}">(${fmtT(d28.fdyOp)})</span></td>
+      <td>DS내 ${share27(d27.fdyRev)} · OPM ${opmStr(d27.fdyOp, d27.fdyRev)}</td>
+    </tr>
+    <tr class="tot-row">
+      <td>DS 부문 합계 매출 (OP / OPM)</td>
+      <td>130.1 (24.8)</td><td>352.4 (247.0)</td>
+      <td>${fmtT(d26.dsRev)} (${fmtT(d26.dsOp)} / ${opmStr(d26.dsOp, d26.dsRev)})</td>
+      <td>${fmtT(d27.dsRev)} (${fmtT(d27.dsOp)} / ${opmStr(d27.dsOp, d27.dsRev)})</td>
+      <td>${fmtT(d28.dsRev)} (${fmtT(d28.dsOp)} / ${opmStr(d28.dsOp, d28.dsRev)})</td>
+      <td>감가 ${fmtT(d27.dep)}조 · CAPEX ${fmtT(d27.capex)}조</td>
+    </tr>
+    <tr class="sub-hdr"><td colspan="7">▸ 삼성전자 전사 연결 손익 & 주당 가치</td></tr>
+    <tr>
+      <td class="row-lbl">비DS 합계 (DX·SDC·Harman)</td>
+      <td class="muted">233.6 (18.3)</td><td class="muted">-</td>
+      <td>${fmtT(t26.nonRev)} (${fmtT(t26.nonOp)})</td>
+      <td>${fmtT(t27.nonRev)} (${fmtT(t27.nonOp)})</td>
+      <td>${fmtT(t28.nonRev)} (${fmtT(t28.nonOp)})</td>
+      <td>내부거래조정 ${STATE.elimPct}%</td>
+    </tr>
+    <tr class="tot-row">
+      <td>전사 매출 / 영업이익 (OPM)</td>
+      <td>333.6 / 43.6</td><td>500.6 / 254.2</td>
+      <td>${fmtT(t26.rev)} / ${fmtT(t26.op)} (${t26.opm.toFixed(1)}%)</td>
+      <td>${fmtT(t27.rev)} / ${fmtT(t27.op)} (${t27.opm.toFixed(1)}%)</td>
+      <td>${fmtT(t28.rev)} / ${fmtT(t28.op)} (${t28.opm.toFixed(1)}%)</td>
+      <td>지배순이익 ${fmtT(t27.ni)}조 (27E)</td>
+    </tr>
+    <tr>
+      <td class="row-lbl">추정 EPS / BPS (원)</td>
+      <td class="muted">-</td><td class="muted">-</td>
+      <td class="mint">${fmtWon(t26.eps)} / ${fmtWon(t26.bps)}</td>
+      <td class="mint">${fmtWon(t27.eps)} / ${fmtWon(t27.bps)}</td>
+      <td class="mint">${fmtWon(t28.eps)} / ${fmtWon(t28.bps)}</td>
+      <td>현재가 기준 27E PER ${(BASE_PRICE / Math.max(1, t27.eps)).toFixed(1)}x</td>
+    </tr>
+  `;
+
+  // Non-DS row outputs
+  m.nonDsProj.forEach((s, si) => {
+    const el = document.getElementById("nonds-out-" + si);
+    if (el) el.textContent = `${fmtT(s.rev["2027E"])}조 / ${fmtT(s.op["2027E"])}조`;
+  });
+
+  // Capex table outputs
+  m.qRes.forEach((q, i) => {
+    const cEl = document.getElementById("cx-conv-" + i);
+    const dEl = document.getElementById("cx-dep-" + i);
+    if (cEl) cEl.textContent = `${q.convDramWspm}K`;
+    if (dEl) dEl.textContent = `${fmtT(q.dep, 2)}조`;
+  });
+
+  updateEngineOutputs();
+  if (activeNav === 0) renderDashboardCharts();
+  if (activeNav === 2) renderCapexCharts();
+  if (activeNav === 3) renderHeatmap();
+}
+
+function updateEngineOutputs() {
+  if (!lastModel) return;
+  lastModel.qRes.forEach((q, i) => {
+    const rEl = document.getElementById("eo-rev-" + i);
+    const oEl = document.getElementById("eo-op-" + i);
+    if (!rEl || !oEl) return;
+
+    if (activeEngine === 0) {
+      const sEl = document.getElementById("eo-ship-" + i);
+      if (sEl) sEl.textContent = fmtT(q.hbmShipBGb, 2);
+      rEl.textContent = fmtT(q.hbmRev);
+      oEl.innerHTML = `${fmtT(q.hbmOp)} <span class="muted">(${q.hbmOpm.toFixed(0)}%)</span>`;
+    } else if (activeEngine === 1) {
+      const wEl = document.getElementById("eo-wspm-" + i);
+      if (wEl) wEl.textContent = `${q.convDramWspm}K`;
+      rEl.textContent = fmtT(q.dramRev);
+      oEl.innerHTML = `${fmtT(q.dramOp)} <span class="muted">(${q.dramOpm.toFixed(0)}%)</span>`;
+    } else if (activeEngine === 2) {
+      rEl.textContent = fmtT(q.nandRev);
+      oEl.innerHTML = `${fmtT(q.nandOp)} <span class="muted">(${q.nandOpm.toFixed(0)}%)</span>`;
+    } else {
+      rEl.textContent = fmtT(q.fdyRev);
+      oEl.innerHTML = `<span class="${q.fdyOp >= 0 ? 'pos' : 'neg'}">${fmtT(q.fdyOp)}</span> <span class="muted">(${q.fdyOpm.toFixed(0)}%)</span>`;
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Plotly Charts
+// ---------------------------------------------------------------------------
+function renderDashboardCharts() {
+  if (!lastModel) return;
+  const qr = lastModel.qRes;
+  const xs = qr.map(x => x.q);
+
+  const revTraces = [
+    { x: xs, y: qr.map(x => x.hbmRev), name: "HBM", type: "bar", marker: { color: "#60a5fa" } },
+    { x: xs, y: qr.map(x => x.dramRev), name: "범용 DRAM", type: "bar", marker: { color: "#34d399" } },
+    { x: xs, y: qr.map(x => x.nandRev), name: "NAND", type: "bar", marker: { color: "#fbbf24" } },
+    { x: xs, y: qr.map(x => x.fdyRev), name: "Foundry·LSI", type: "bar", marker: { color: "#c084fc" } },
+    {
+      x: xs, y: qr.map(x => x.dsOpm), name: "DS OPM(%)", type: "scatter", mode: "lines+markers",
+      yaxis: "y2", line: { color: "#f8fafc", width: 2.2 }, marker: { size: 5, color: "#f8fafc" }
+    }
+  ];
+  Plotly.react("plot-q-rev", revTraces, {
+    barmode: "stack",
+    paper_bgcolor: "rgba(0,0,0,0)", plot_bgcolor: "rgba(0,0,0,0)",
+    margin: { l: 42, r: 42, t: 10, b: 36 },
+    legend: { orientation: "h", y: -0.22, font: { size: 10, color: "#cbd5e1" } },
+    xaxis: { tickfont: { size: 10, color: "#9ca3af" }, showgrid: false },
+    yaxis: { tickfont: { size: 10, color: "#9ca3af" }, gridcolor: "rgba(156,163,175,0.12)", ticksuffix: "조" },
+    yaxis2: { overlaying: "y", side: "right", tickfont: { size: 10, color: "#cbd5e1" }, showgrid: false, ticksuffix: "%", range: [0, 95] }
+  }, { displayModeBar: false, responsive: true });
+
+  const opTraces = [
+    { x: xs, y: qr.map(x => x.hbmOp), name: "HBM OP", type: "bar", marker: { color: "#60a5fa" } },
+    { x: xs, y: qr.map(x => x.dramOp), name: "범용 DRAM OP", type: "bar", marker: { color: "#34d399" } },
+    { x: xs, y: qr.map(x => x.nandOp), name: "NAND OP", type: "bar", marker: { color: "#fbbf24" } },
+    { x: xs, y: qr.map(x => x.fdyOp), name: "Foundry·LSI OP", type: "bar", marker: { color: "#f87171" } }
+  ];
+  Plotly.react("plot-q-op", opTraces, {
+    barmode: "relative",
+    paper_bgcolor: "rgba(0,0,0,0)", plot_bgcolor: "rgba(0,0,0,0)",
+    margin: { l: 42, r: 16, t: 10, b: 36 },
+    legend: { orientation: "h", y: -0.22, font: { size: 10, color: "#cbd5e1" } },
+    xaxis: { tickfont: { size: 10, color: "#9ca3af" }, showgrid: false },
+    yaxis: { tickfont: { size: 10, color: "#9ca3af" }, gridcolor: "rgba(156,163,175,0.12)", zerolinecolor: "rgba(255,255,255,0.3)", ticksuffix: "조" }
+  }, { displayModeBar: false, responsive: true });
+}
+
+function renderCapexCharts() {
+  if (!lastModel) return;
+  const qr = lastModel.qRes;
+  const xs = qr.map(x => x.q);
+
+  Plotly.react("plot-wafer", [
+    { x: xs, y: qr.map(x => x.hbmWspm), name: "HBM 투입 (K)", type: "bar", marker: { color: "#60a5fa" } },
+    { x: xs, y: qr.map(x => x.convDramWspm), name: "범용 DRAM 잔여 (K)", type: "bar", marker: { color: "#34d399" } }
+  ], {
+    barmode: "stack",
+    paper_bgcolor: "rgba(0,0,0,0)", plot_bgcolor: "rgba(0,0,0,0)",
+    margin: { l: 46, r: 16, t: 10, b: 36 },
+    legend: { orientation: "h", y: -0.24, font: { size: 10, color: "#cbd5e1" } },
+    xaxis: { tickfont: { size: 10, color: "#9ca3af" } },
+    yaxis: { tickfont: { size: 10, color: "#9ca3af" }, gridcolor: "rgba(156,163,175,0.12)", ticksuffix: "K" }
+  }, { displayModeBar: false, responsive: true });
+
+  Plotly.react("plot-capex", [
+    { x: xs, y: qr.map(x => x.capex), name: "DS 분기 CAPEX", type: "bar", marker: { color: "rgba(251,191,36,0.65)" } },
+    { x: xs, y: qr.map(x => x.dep), name: "분기 감가상각비 (4Q 시차)", type: "scatter", mode: "lines+markers", line: { color: "#f87171", width: 2.4 }, marker: { size: 6, color: "#f87171" } }
+  ], {
+    paper_bgcolor: "rgba(0,0,0,0)", plot_bgcolor: "rgba(0,0,0,0)",
+    margin: { l: 42, r: 16, t: 10, b: 36 },
+    legend: { orientation: "h", y: -0.24, font: { size: 10, color: "#cbd5e1" } },
+    xaxis: { tickfont: { size: 10, color: "#9ca3af" } },
+    yaxis: { tickfont: { size: 10, color: "#9ca3af" }, gridcolor: "rgba(156,163,175,0.12)", ticksuffix: "조" }
+  }, { displayModeBar: false, responsive: true });
+}
+
+// ---------------------------------------------------------------------------
+// 2D Sensitivity Heatmap
+// ---------------------------------------------------------------------------
+function renderHeatmap() {
+  const mode = document.getElementById("hm-mode").value;
+  const metric = document.getElementById("hm-metric").value;
+
+  let rowTitle, colTitle, rowVals, colVals, rowFmt, colFmt, evalFn;
+  if (mode === "hbm_fdy") {
+    rowTitle = "HBM ASP ($/GB)";
+    colTitle = "Foundry 가동률";
+    rowVals = [-6, -3, 0, 3, 6];
+    colVals = [-10, -5, 0, 5, 10];
+    rowFmt = d => `${d >= 0 ? '+' : ''}${d}$/GB`;
+    colFmt = d => `${d >= 0 ? '+' : ''}${d}%p`;
+    evalFn = (r, c) => runModel(STATE, { hbmAspDelta: r, fdyUtilDelta: c });
+  } else if (mode === "dram_fx") {
+    rowTitle = "범용 DRAM ASP";
+    colTitle = "원/달러 환율";
+    rowVals = [-6, -3, 0, 3, 6];
+    colVals = [-120, -60, 0, 60, 120];
+    rowFmt = d => `${d >= 0 ? '+' : ''}${d}%p/Q`;
+    colFmt = d => `${Math.round(STATE.fx + d)}원`;
+    evalFn = (r, c) => runModel(STATE, { dramAspDelta: r, fx: STATE.fx + c });
+  } else {
+    rowTitle = "적용 배수";
+    colTitle = "HBM 수율";
+    const stepM = STATE.valMode === "Fwd PBR" ? 0.3 : 1.5;
+    rowVals = [-2 * stepM, -stepM, 0, stepM, 2 * stepM];
+    colVals = [-8, -4, 0, 4, 8];
+    rowFmt = d => `${(STATE.mult + d).toFixed(1)}x`;
+    colFmt = d => `${d >= 0 ? '+' : ''}${d}%p`;
+    evalFn = (r, c) => runModel(STATE, { mult: Math.max(0.5, STATE.mult + r), hbmYieldDelta: c });
+  }
+
+  let html = `<thead><tr><th>${rowTitle} ＼ ${colTitle}</th>${colVals.map(c => `<th>${colFmt(c)}</th>`).join("")}</tr></thead><tbody>`;
+  rowVals.forEach((rv, ri) => {
+    html += `<tr><th style="text-align:left;">${rowFmt(rv)}</th>`;
+    colVals.forEach((cv, ci) => {
+      const res = evalFn(rv, cv);
+      const isBase = ri === 2 && ci === 2;
+      let mainTxt, subTxt, score;
+      if (metric === "tp") {
+        mainTxt = fmtWon(res.tp);
+        subTxt = fmtPct(res.upside, true);
+        score = res.upside;
+      } else if (metric === "ds_op27") {
+        mainTxt = `${fmtT(res.dsAnn["2027E"].dsOp)}조`;
+        subTxt = `OPM ${(res.dsAnn["2027E"].dsOp / Math.max(1, res.dsAnn["2027E"].dsRev) * 100).toFixed(1)}%`;
+        score = (res.dsAnn["2027E"].dsOp - lastModel.dsAnn["2027E"].dsOp) * 0.8;
+      } else {
+        mainTxt = fmtWon(res.totAnn["2027E"].eps);
+        subTxt = `컨센 ${fmtPct(((res.totAnn["2027E"].eps - CONS.eps27) / CONS.eps27) * 100, true)}`;
+        score = ((res.totAnn["2027E"].eps - CONS.eps27) / CONS.eps27) * 100;
+      }
+      const bg = score >= 60 ? "rgba(16,185,129,0.34)"
+        : score >= 20 ? "rgba(16,185,129,0.18)"
+        : score >= -10 ? "rgba(148,163,184,0.12)"
+        : "rgba(239,68,68,0.24)";
+      html += `<td class="hm-cell ${isBase ? 'hm-base' : ''}" style="background:${bg};">
+        <div>${mainTxt}</div><div class="muted" style="font-size:10px;font-weight:500;">${subTxt}</div>
+      </td>`;
+    });
+    html += "</tr>";
+  });
+  html += "</tbody>";
+  document.getElementById("hm-table").innerHTML = html;
+}
+
+// ---------------------------------------------------------------------------
+// Backup & Copy to Notion
+// ---------------------------------------------------------------------------
+function exportJson() {
+  const blob = new Blob([JSON.stringify(STATE, null, 2)], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `KR_005930_ds_model_${new Date().toISOString().slice(0, 10)}.json`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
+function importJson(ev) {
+  const file = ev.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = e => {
+    try {
+      const parsed = JSON.parse(e.target.result);
+      if (parsed && parsed.hbm && parsed.dram) {
+        STATE = { ...makePresetState("base"), ...parsed };
+        saveState();
+        syncGlobalControls();
+        renderNonDsTable();
+        renderEngineTable();
+        renderCapexTable();
+        updateAll();
+      }
+    } catch (err) {
+      alert("JSON 형식이 올바르지 않습니다.");
+    }
+  };
+  reader.readAsText(file);
+  ev.target.value = "";
+}
+
+function copyToNotion() {
+  if (!lastModel) return;
+  const m = lastModel;
+  const d26 = m.dsAnn["2026E"], d27 = m.dsAnn["2027E"], d28 = m.dsAnn["2028E"];
+  const t26 = m.totAnn["2026E"], t27 = m.totAnn["2027E"], t28 = m.totAnn["2028E"];
+  const b = m.totAnn[STATE.basisYr];
+
+  const lines = [
+    `### 🔬 삼성전자 (005930) DS 4대 엔진 정밀 추정 스냅샷`,
+    `- **상단 DB 속성 입력값:** \`Val_Method\` = **${STATE.valMode}** | \`My_EPS_FY1\` = **${Math.round(b.eps)}** | \`My_BPS_FY1\` = **${Math.round(b.bps)}** | \`Target_Multiple\` = **${STATE.mult}** → 목표주가 **${fmtWon(m.tp)}** (현재가 대비 **${fmtPct(m.upside, true)}**, 컨센 괴리 **${fmtPct(m.consGap, true)}**)`,
+    `- **거시·물리 가정:** 환율 **${STATE.fx}원** | 27.4Q HBM **${STATE.hbm.wspm[4]}K WSPM** (수율 ${STATE.hbm.yieldPct[4]}%, ASP $${STATE.hbm.aspPerGb[4]}/GB) | Foundry 27.4Q 가동률 **${STATE.fdy.utilPct[4]}%** | 27E DS CAPEX **${fmtT(d27.capex)}조** (감가 ${fmtT(d27.dep)}조)`,
+    ``,
+    `| 구분 (조원) | 2026E 매출 (OP) | 2027E 매출 (OP) | 2028E 매출 (OP) |`,
+    `| :--- | :---: | :---: | :---: |`,
+    `| **① HBM** | ${fmtT(d26.hbmRev)} (${fmtT(d26.hbmOp)}) | ${fmtT(d27.hbmRev)} (${fmtT(d27.hbmOp)}) | ${fmtT(d28.hbmRev)} (${fmtT(d28.hbmOp)}) |`,
+    `| **② 범용 DRAM** | ${fmtT(d26.dramRev)} (${fmtT(d26.dramOp)}) | ${fmtT(d27.dramRev)} (${fmtT(d27.dramOp)}) | ${fmtT(d28.dramRev)} (${fmtT(d28.dramOp)}) |`,
+    `| **③ NAND Flash** | ${fmtT(d26.nandRev)} (${fmtT(d26.nandOp)}) | ${fmtT(d27.nandRev)} (${fmtT(d27.nandOp)}) | ${fmtT(d28.nandRev)} (${fmtT(d28.nandOp)}) |`,
+    `| **④ Foundry · LSI** | ${fmtT(d26.fdyRev)} (${fmtT(d26.fdyOp)}) | ${fmtT(d27.fdyRev)} (${fmtT(d27.fdyOp)}) | ${fmtT(d28.fdyRev)} (${fmtT(d28.fdyOp)}) |`,
+    `| **DS 부문 합계** | **${fmtT(d26.dsRev)} (${fmtT(d26.dsOp)})** | **${fmtT(d27.dsRev)} (${fmtT(d27.dsOp)})** | **${fmtT(d28.dsRev)} (${fmtT(d28.dsOp)})** |`,
+    `| **전사 연결 (EPS)** | **${fmtT(t26.rev)} / ${fmtT(t26.op)} (${fmtWon(t26.eps)})** | **${fmtT(t27.rev)} / ${fmtT(t27.op)} (${fmtWon(t27.eps)})** | **${fmtT(t28.rev)} / ${fmtT(t28.op)} (${fmtWon(t28.eps)})** |`
+  ];
+  const md = lines.join("\n");
+  const done = () => {
+    const btn = document.getElementById("copy-btn");
+    btn.textContent = "복사됨 ✓ (노션에 Ctrl+V)";
+    setTimeout(() => { btn.textContent = "📋 노션 표 복사"; }, 2200);
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(md).then(done).catch(() => fallbackCopy(md, done));
+  } else {
+    fallbackCopy(md, done);
+  }
+}
+
+function fallbackCopy(text, cb) {
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  document.body.appendChild(ta);
+  ta.select();
+  try { document.execCommand("copy"); } catch (e) {}
+  document.body.removeChild(ta);
+  cb();
+}
+
+// Init
+syncGlobalControls();
+renderNonDsTable();
+renderEngineTable();
+renderCapexTable();
+updateAll();
+window.addEventListener("resize", () => {
+  ["plot-q-rev", "plot-q-op", "plot-wafer", "plot-capex"].forEach(id => {
+    const el = document.getElementById(id);
+    if (el && el.offsetParent !== null) Plotly.Plots.resize(el);
+  });
+});
+</script>
+</body>
+</html>
