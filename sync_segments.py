@@ -33,6 +33,13 @@ SEC_HEADERS = {
     "User-Agent": SEC_USER_AGENT,
     "Accept-Encoding": "gzip, deflate",
 }
+BROWSER_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8",
+}
 KST = timezone(timedelta(hours=9))
 SEG_DIR = Path("docs/segments")
 SEG_DIR.mkdir(parents=True, exist_ok=True)
@@ -169,6 +176,266 @@ def resolve_gemini_models() -> list[str]:
 
     final_list = healthy + [m for m in ordered[:6] if m not in healthy]
     return final_list or ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-flash-latest"]
+
+
+# ---------------------------------------------------------------------------
+# 0. 네이버 증권 컨센서스 수집기 (KR 전용 — WiseReport 3개년 + 모바일 + PC 3중 폴백)
+# ---------------------------------------------------------------------------
+def parse_kor_num(raw) -> float | None:
+    if raw is None:
+        return None
+    s = re.sub(r"<[^>]+>", "", str(raw))
+    s = html_lib.unescape(s).replace(",", "").replace("원", "").replace("%", "").replace("배", "").strip()
+    if not s or s in ("-", "N/A", "nan", "None", "적자지속", "흑자전환", "적자전환"):
+        return None
+    m = re.search(r"-?\d+(?:\.\d+)?", s)
+    if not m:
+        return None
+    try:
+        return float(m.group(0))
+    except ValueError:
+        return None
+
+
+def strip_tags(raw: str) -> str:
+    txt = re.sub(r"<[^>]+>", " ", raw)
+    return re.sub(r"\s+", " ", html_lib.unescape(txt)).strip()
+
+
+def match_naver_metric_key(label: str) -> str | None:
+    clean = re.sub(r"\s+", "", label)
+    if clean.startswith("매출액") or clean == "영업수익":
+        return "rev"
+    if clean == "영업이익":
+        return "op"
+    if "영업이익률" in clean:
+        return "opm"
+    if "당기순이익(지배)" in clean or "지배주주순이익" in clean:
+        return "ni_ctrl"
+    if clean == "당기순이익":
+        return "ni"
+    if clean.startswith("EPS"):
+        return "eps"
+    if clean.startswith("BPS"):
+        return "bps"
+    if clean.startswith("PER"):
+        return "per"
+    if clean.startswith("PBR"):
+        return "pbr"
+    if clean.startswith("ROE"):
+        return "roe"
+    return None
+
+
+def fetch_naver_consensus(ticker: str) -> dict:
+    """
+    네이버 증권(WiseReport/FnGuide + 모바일 API + PC 메인)에서 연간 컨센서스(억원/원) 및 목표주가 수집.
+    반환 형태:
+    {
+      "source": "네이버 증권 컨센서스 (FnGuide)",
+      "target_price": float | None,
+      "recomm_mean": float | None,
+      "years": {
+        "2026": {"rev": 억원, "op": 억원, "opm": %, "ni": 억원, "eps": 원, "bps": 원, "per": 배, "pbr": 배},
+        ...
+      }
+    }
+    """
+    code = ticker.strip().zfill(6)
+    out: dict = {"source": "", "target_price": None, "recomm_mean": None, "years": {}}
+    sources_used: list[str] = []
+
+    def merge_year_metric(yr: str, key: str, val: float | None, overwrite: bool = False):
+        if val is None:
+            return
+        yd = out["years"].setdefault(yr, {})
+        if key == "ni_ctrl":
+            yd["ni"] = val
+            yd["_ni_ctrl"] = True
+            return
+        if key == "ni" and yd.get("_ni_ctrl"):
+            return
+        if overwrite or yd.get(key) is None:
+            yd[key] = val
+
+    # 1) WiseReport (네이버 종목분석 탭 — 3개년(FY1/FY2/FY3) 컨센서스 포함)
+    try:
+        c101_url = f"https://navercomp.wisereport.co.kr/v2/company/c1010001.aspx?cmp_cd={code}"
+        r1 = requests.get(c101_url, headers={**BROWSER_HEADERS, "Referer": "https://finance.naver.com/"}, timeout=15)
+        if r1.status_code == 200:
+            t1 = r1.text
+            tp_m = re.search(r"목표주가[^0-9]{0,80}([0-9,]{3,})", t1)
+            if tp_m and out["target_price"] is None:
+                out["target_price"] = parse_kor_num(tp_m.group(1))
+
+            enc_m = re.search(r"encparam\s*:\s*['\"]([^'\"]+)['\"]", t1)
+            id_m = re.search(r"cF1001\.aspx[\s\S]{0,400}?id\s*:\s*['\"]([A-Za-z0-9]+)['\"]", t1)
+            if not id_m:
+                id_m = re.search(r"id\s*:\s*['\"]([A-Za-z0-9]{8,20})['\"]", t1)
+            if enc_m:
+                ajax_params = {
+                    "cmp_cd": code,
+                    "fin_typ": "0",
+                    "freq_typ": "Y",
+                    "encparam": enc_m.group(1),
+                }
+                if id_m:
+                    ajax_params["id"] = id_m.group(1)
+                r2 = requests.get(
+                    "https://navercomp.wisereport.co.kr/v2/company/ajax/cF1001.aspx",
+                    params=ajax_params,
+                    headers={**BROWSER_HEADERS, "Referer": c101_url, "X-Requested-With": "XMLHttpRequest"},
+                    timeout=15,
+                )
+                if r2.status_code == 200 and "<table" in r2.text.lower():
+                    tbl_html = r2.text
+                    thead_m = re.search(r"(?is)<thead[^>]*>(.*?)</thead>", tbl_html)
+                    tbody_m = re.search(r"(?is)<tbody[^>]*>(.*?)</tbody>", tbl_html)
+                    if thead_m and tbody_m:
+                        col_meta: list[tuple[str, bool]] = []
+                        for tr_h in re.findall(r"(?is)<tr[^>]*>(.*?)</tr>", thead_m.group(1)):
+                            ths = [strip_tags(x) for x in re.findall(r"(?is)<th[^>]*>(.*?)</th>", tr_h)]
+                            yr_cols = []
+                            for th in ths:
+                                ym = re.search(r"(20\d{2})\s*[./]\s*\d{2}", th)
+                                if ym:
+                                    is_e = "(E)" in th.upper() or "E)" in th.upper() or "컨센" in th
+                                    yr_cols.append((ym.group(1), is_e))
+                            if len(yr_cols) >= 3:
+                                col_meta = yr_cols
+                                break
+
+                        if col_meta:
+                            hit_any = False
+                            for tr_b in re.findall(r"(?is)<tr[^>]*>(.*?)</tr>", tbody_m.group(1)):
+                                th_m = re.search(r"(?is)<th[^>]*>(.*?)</th>", tr_b)
+                                if not th_m:
+                                    continue
+                                mkey = match_naver_metric_key(strip_tags(th_m.group(1)))
+                                if not mkey:
+                                    continue
+                                tds = re.findall(r"(?is)<td[^>]*>(.*?)</td>", tr_b)
+                                for (yr, is_e), td_raw in zip(col_meta, tds):
+                                    if is_e:
+                                        v = parse_kor_num(td_raw)
+                                        if v is not None:
+                                            merge_year_metric(yr, mkey, v, overwrite=True)
+                                            hit_any = True
+                            if hit_any:
+                                sources_used.append("WiseReport")
+    except Exception as e:
+        print(f"  -> [NAVER WiseReport WARN] {code}: {e}")
+
+    # 2) 모바일 네이버 API (목표주가 + 연간 컨센서스 보강)
+    try:
+        r_int = requests.get(
+            f"https://m.stock.naver.com/api/stock/{code}/integration",
+            headers={**BROWSER_HEADERS, "Referer": f"https://m.stock.naver.com/domestic/stock/{code}/total"},
+            timeout=12,
+        )
+        if r_int.status_code == 200:
+            cinfo = r_int.json().get("consensusInfo") or {}
+            tp_v = parse_kor_num(cinfo.get("priceTargetMean"))
+            if tp_v and tp_v > 0:
+                out["target_price"] = tp_v
+                sources_used.append("NaverMobile")
+            rm_v = parse_kor_num(cinfo.get("recommMean"))
+            if rm_v:
+                out["recomm_mean"] = rm_v
+    except Exception as e:
+        print(f"  -> [NAVER Integration WARN] {code}: {e}")
+
+    try:
+        r_fin = requests.get(
+            f"https://m.stock.naver.com/api/stock/{code}/finance/annual",
+            headers={**BROWSER_HEADERS, "Referer": f"https://m.stock.naver.com/domestic/stock/{code}/finance/annual"},
+            timeout=12,
+        )
+        if r_fin.status_code == 200:
+            finfo = r_fin.json().get("financeInfo") or {}
+            titles = finfo.get("trTitleList") or []
+            cons_cols = []
+            for t in titles:
+                t_str = str(t.get("title", ""))
+                is_c = str(t.get("isConsensus", "")).upper() == "Y" or "(E)" in t_str.upper()
+                ym = re.search(r"(20\d{2})", t_str)
+                if is_c and ym:
+                    cons_cols.append((str(t.get("key", "")), ym.group(1)))
+            if cons_cols:
+                hit_m = False
+                for row in finfo.get("rowList") or []:
+                    mkey = match_naver_metric_key(str(row.get("title", "")))
+                    if not mkey:
+                        continue
+                    cols_map = row.get("columns") or {}
+                    for ckey, yr in cons_cols:
+                        cell = cols_map.get(ckey) or {}
+                        v = parse_kor_num(cell.get("value"))
+                        if v is not None:
+                            merge_year_metric(yr, mkey, v, overwrite=False)
+                            hit_m = True
+                if hit_m and "NaverMobile" not in sources_used:
+                    sources_used.append("NaverMobile")
+    except Exception as e:
+        print(f"  -> [NAVER Annual API WARN] {code}: {e}")
+
+    # 3) PC 네이버 메인 페이지 폴백 (목표주가 + cop_analysis 표)
+    if out["target_price"] is None or not out["years"]:
+        try:
+            r_pc = requests.get(
+                f"https://finance.naver.com/item/main.naver?code={code}",
+                headers=BROWSER_HEADERS,
+                timeout=12,
+            )
+            if r_pc.status_code == 200:
+                pc_html = r_pc.text
+                if out["target_price"] is None:
+                    m_tp = re.search(r"투자의견[\s\S]{0,600}?목표주가[\s\S]{0,200}?<em[^>]*>([0-9,]+)</em>", pc_html)
+                    if m_tp:
+                        out["target_price"] = parse_kor_num(m_tp.group(1))
+                if not out["years"]:
+                    sec_m = re.search(r"(?is)class=\"section cop_analysis\"[\s\S]*?<table[^>]*>(.*?)</table>", pc_html)
+                    if sec_m:
+                        tbl = sec_m.group(1)
+                        th_m = re.search(r"(?is)<thead[^>]*>(.*?)</thead>", tbl)
+                        tb_m = re.search(r"(?is)<tbody[^>]*>(.*?)</tbody>", tbl)
+                        if th_m and tb_m:
+                            yr_cols = []
+                            for tr_h in re.findall(r"(?is)<tr[^>]*>(.*?)</tr>", th_m.group(1)):
+                                ths = [strip_tags(x) for x in re.findall(r"(?is)<th[^>]*>(.*?)</th>", tr_h)]
+                                found = [
+                                    (re.search(r"(20\d{2})", x).group(1), "(E)" in x.upper())
+                                    for x in ths
+                                    if re.search(r"20\d{2}\.\d{2}", x)
+                                ]
+                                if len(found) >= 4:
+                                    yr_cols = found[:4]  # 앞 4개 = 최근 연간 실적
+                                    break
+                            for tr_b in re.findall(r"(?is)<tr[^>]*>(.*?)</tr>", tb_m.group(1)):
+                                label_m = re.search(r"(?is)<th[^>]*>(.*?)</th>", tr_b)
+                                if not label_m:
+                                    continue
+                                mkey = match_naver_metric_key(strip_tags(label_m.group(1)))
+                                if not mkey:
+                                    continue
+                                tds = re.findall(r"(?is)<td[^>]*>(.*?)</td>", tr_b)[:4]
+                                for (yr, is_e), td_raw in zip(yr_cols, tds):
+                                    if is_e:
+                                        merge_year_metric(yr, mkey, parse_kor_num(td_raw), overwrite=False)
+                            if out["years"]:
+                                sources_used.append("NaverPC")
+        except Exception as e:
+            print(f"  -> [NAVER PC WARN] {code}: {e}")
+
+    for yr, yd in out["years"].items():
+        yd.pop("_ni_ctrl", None)
+        if yd.get("opm") is None and yd.get("rev") and yd["rev"] > 0 and yd.get("op") is not None:
+            yd["opm"] = round((yd["op"] / yd["rev"]) * 100.0, 1)
+
+    if sources_used:
+        out["source"] = f"네이버 증권 컨센서스 ({'·'.join(dict.fromkeys(sources_used))})"
+    print(f"  -> [NAVER CONS] {code} | TP={out['target_price']} | Years={sorted(out['years'].keys())} | Src={out['source'] or 'None'}")
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -446,7 +713,6 @@ def fetch_company_financials_history(
         eps = get_num(pr, "EPS")
         bps = get_num(pr, "BPS")
         if yr is not None and int(yr) >= start_year and rev_b is not None:
-            # DB_Financials_5Y 단위: 십억 현지통화(B) -> KRW: 억원(*10) / USD: $M(*1000)
             mult = 10.0 if currency == "KRW" else 1000.0
             rows.append({
                 "period": str(int(yr)),
@@ -587,7 +853,6 @@ def rescale_all_money(data: dict, factor: float) -> None:
 
 
 def reconcile_unit_scale(data: dict, anchor: list[dict]) -> None:
-    """DB_Financials_5Y 확정 매출과 비교해 10x/100x/1000x 단위 오차를 자동 보정."""
     if not anchor:
         return
     anchor_map = {str(r["period"]): float(r["revenue"]) for r in anchor if r.get("revenue") and r["revenue"] > 0}
@@ -612,7 +877,6 @@ def reconcile_unit_scale(data: dict, anchor: list[dict]) -> None:
 
 
 def dedupe_cross_segment_subs(segs: list[dict]) -> None:
-    """타 대분류 사업부와 매출이 사실상 동일한 중복 하위 항목 및 대분류 100% 중복 단일 항목 제거."""
     def series_matches(a: list, b: list, tol: float = 0.12) -> bool:
         pairs = [(x, y) for x, y in zip(a, b) if x is not None and y is not None and abs(y) > 0]
         if not pairs:
@@ -626,7 +890,6 @@ def dedupe_cross_segment_subs(segs: list[dict]) -> None:
             sub_rev = sub.get("revenue") or []
             if not any(v is not None for v in sub_rev):
                 continue
-            # 다른 대분류 사업부(j != i)의 매출 시계열과 동일하면 잘못 종속된 항목으로 간주해 제거
             is_other_top = any(
                 series_matches(sub_rev, other.get("revenue") or [], tol=0.12)
                 for j, other in enumerate(segs)
@@ -637,7 +900,6 @@ def dedupe_cross_segment_subs(segs: list[dict]) -> None:
                 continue
             cleaned.append(sub)
 
-        # 단일 하위 항목이 소속 대분류 전체와 사실상 동일(<=8% 차이)하면 중복 제거
         if len(cleaned) == 1 and series_matches(cleaned[0]["revenue"], seg["revenue"], tol=0.08):
             cleaned = []
         seg["sub_segments"] = cleaned
@@ -690,13 +952,9 @@ def normalize_and_validate(data: dict, anchor: list[dict], start_year: int = 202
             sub["revenue"] = pad_and_trim(sub.get("revenue"))
             sub["op"] = pad_and_trim(sub.get("op"))
 
-    # 1) DB_Financials_5Y 기준 10x/100x 단위 착오 자동 교정
     reconcile_unit_scale(data, anchor)
-
-    # 2) 타 대분류 중복 종속 하위 사업부 제거
     dedupe_cross_segment_subs(segs)
 
-    # 3) 전사 및 사업부별 OPM·비중 정밀 계산 (단위 승격 전)
     tot["opm"] = calc_opm(tot["revenue"], tot["op"])
     seg_sums = []
     for i in range(n):
@@ -729,7 +987,6 @@ def normalize_and_validate(data: dict, anchor: list[dict], start_year: int = 202
         else:
             status = f"정합성 통과 (부문합 vs 전사 차이 {diff_pct:.1f}%)"
 
-    # 4) 자동 단위 승격: 억원 >= 100,000 (10조원+) -> 조원 / $M >= 100,000 ($100B+) -> $B
     all_money = [v for v in tot["revenue"] + tot["op"] if v is not None]
     for seg in segs:
         all_money.extend(v for v in seg["revenue"] + seg["op"] if v is not None)
@@ -749,7 +1006,7 @@ def normalize_and_validate(data: dict, anchor: list[dict], start_year: int = 202
 
 
 # ---------------------------------------------------------------------------
-# 3. 제논 스타일 다크모드 계층형 차트 HTML + 향후 이익 추정 시뮬레이터 HTML
+# 3. 제논 스타일 다크모드 계층형 차트 HTML
 # ---------------------------------------------------------------------------
 COMMON_CHART_JS = """
 function hexToRgba(hex, alpha) {
@@ -1003,7 +1260,7 @@ const X_IDX = PERIODS.map((_, i) => i);
 
 
 # ---------------------------------------------------------------------------
-# 3-2. 노션 내 인터랙티브 향후 이익 추정 시뮬레이터 HTML 생성
+# 3-2. 컨센서스(네이버 수집) vs 커스텀(직접 산출) 듀얼 모드 시뮬레이터 HTML
 # ---------------------------------------------------------------------------
 def build_forecast_payload(
     name: str,
@@ -1013,13 +1270,13 @@ def build_forecast_payload(
     company_props: dict,
     data: dict,
     anchor: list[dict],
+    naver_cons: dict | None = None,
 ) -> dict:
     periods = data["periods"]
     unit = data.get("unit", "억원" if currency == "KRW" else "$M")
     unit_mult_map = {"억원": 1e8, "조원": 1e12, "$M": 1e6, "$B": 1e9}
     unit_mult = unit_mult_map.get(unit, 1e8 if currency == "KRW" else 1e6)
 
-    # 연간 시계열만 추출 (과거 실선)
     ann_indices = [i for i, p in enumerate(periods) if re.match(r"^20\d{2}$", p)]
     if not ann_indices:
         ann_indices = [len(periods) - 1]
@@ -1032,9 +1289,9 @@ def build_forecast_payload(
     hist_op = [data["total"]["op"][i] for i in ann_indices]
     hist_opm = [data["total"]["opm"][i] for i in ann_indices]
 
-    # DB_Financials_5Y에서 과거 EPS, 주식수, BPS, 유효세율(OP->NI 비율) 자동 산출
     anchor_by_p = {str(r["period"]): r for r in anchor}
     hist_eps = [anchor_by_p.get(y, {}).get("eps") for y in hist_years]
+    hist_bps = [anchor_by_p.get(y, {}).get("bps") for y in hist_years]
 
     shares = None
     latest_bps = None
@@ -1054,10 +1311,10 @@ def build_forecast_payload(
     per_cur = get_num(company_props, "PER")
     pbr_cur = get_num(company_props, "PBR")
     fwd_per_cur = get_num(company_props, "Fwd_PER")
-    cons_eps_fy1 = get_num(company_props, "Cons_EPS_FY1")
-    cons_eps_fy2 = get_num(company_props, "Cons_EPS_FY2")
-    cons_rev_g = get_num(company_props, "Cons_Rev_Growth")  # Notion Percent -> 소수 (예: 0.15)
-    cons_tp = get_num(company_props, "Cons_TP")
+    prop_cons_eps1 = get_num(company_props, "Cons_EPS_FY1")
+    prop_cons_eps2 = get_num(company_props, "Cons_EPS_FY2")
+    prop_cons_rev_g = get_num(company_props, "Cons_Rev_Growth")
+    prop_cons_tp = get_num(company_props, "Cons_TP")
     val_method = get_text(company_props, "Val_Method")
     target_mult_prop = get_num(company_props, "Target_Multiple")
 
@@ -1069,9 +1326,8 @@ def build_forecast_payload(
             fx = 1400.0 if currency == "KRW" else 1.0
             shares = (mcap_b * 1e9 * fx) / price
         else:
-            shares = 1e8  # 안전 기본값
+            shares = 1e8
 
-    # 유효세율(영업이익 -> 지배순이익 차감률) 자동 추정
     tax_samples = []
     for r in anchor[-3:]:
         op_v, ni_v = r.get("op"), r.get("ni")
@@ -1081,7 +1337,60 @@ def build_forecast_payload(
                 tax_samples.append(ratio)
     eff_tax_pct = round((statistics.median(tax_samples) if tax_samples else 0.22) * 100.0, 1)
 
-    # 최신 분기 누적(예: 2026.3Q누적) 존재 시 연환산 성장률로 FY1 초기값 자동 세팅
+    est_yr_nums = [str(base_yr + 1), str(base_yr + 2), str(base_yr + 3)]
+    est_years = [f"{y}E" for y in est_yr_nums]
+
+    # 네이버 컨센서스(KR) + DB_Companies_Master 폴백 통합
+    naver_cons = naver_cons or {"source": "", "target_price": None, "recomm_mean": None, "years": {}}
+    naver_money_div = 10000.0 if unit == "조원" else 1.0  # 네이버 원천: 억원
+
+    cons_rev: list[float | None] = [None, None, None]
+    cons_op: list[float | None] = [None, None, None]
+    cons_opm: list[float | None] = [None, None, None]
+    cons_eps: list[float | None] = [None, None, None]
+    cons_bps: list[float | None] = [None, None, None]
+    cons_per: list[float | None] = [None, None, None]
+    cons_pbr: list[float | None] = [None, None, None]
+
+    for idx_y, ystr in enumerate(est_yr_nums):
+        yd = naver_cons.get("years", {}).get(ystr) or {}
+        if yd.get("rev") is not None:
+            cons_rev[idx_y] = round(yd["rev"] / naver_money_div, 2)
+        if yd.get("op") is not None:
+            cons_op[idx_y] = round(yd["op"] / naver_money_div, 2)
+        if yd.get("opm") is not None:
+            cons_opm[idx_y] = round(yd["opm"], 1)
+        elif cons_rev[idx_y] and cons_rev[idx_y] > 0 and cons_op[idx_y] is not None:
+            cons_opm[idx_y] = round((cons_op[idx_y] / cons_rev[idx_y]) * 100.0, 1)
+        if yd.get("eps") is not None:
+            cons_eps[idx_y] = round(yd["eps"], 2)
+        if yd.get("bps") is not None:
+            cons_bps[idx_y] = round(yd["bps"], 2)
+        if yd.get("per") is not None:
+            cons_per[idx_y] = round(yd["per"], 2)
+        if yd.get("pbr") is not None:
+            cons_pbr[idx_y] = round(yd["pbr"], 2)
+
+    # 네이버에 비어 있는 항목은 DB_Companies_Master 컨센서스로 폴백
+    if cons_eps[0] is None and prop_cons_eps1 is not None:
+        cons_eps[0] = round(float(prop_cons_eps1), 2)
+    if cons_eps[1] is None and prop_cons_eps2 is not None:
+        cons_eps[1] = round(float(prop_cons_eps2), 2)
+    if cons_rev[0] is None and prop_cons_rev_g is not None and hist_rev[-1]:
+        cons_rev[0] = round(float(hist_rev[-1]) * (1.0 + float(prop_cons_rev_g)), 2)
+
+    for i in range(3):
+        if cons_per[i] is None and price and cons_eps[i] and cons_eps[i] > 0:
+            cons_per[i] = round(price / cons_eps[i], 2)
+        if cons_pbr[i] is None and price and cons_bps[i] and cons_bps[i] > 0:
+            cons_pbr[i] = round(price / cons_bps[i], 2)
+
+    cons_tp = naver_cons.get("target_price") or prop_cons_tp
+    cons_source = naver_cons.get("source") or (
+        "DB_Companies_Master 컨센서스 (yfinance 폴백)" if (cons_eps[0] or cons_tp) else "컨센서스 미제공 종목"
+    )
+
+    # 커스텀 모드 초기값: 기준연도(base_yr) 기준 안정적 기본 가정 (이상치 음수 OPM 방지)
     interim_idx = None
     interim_frac = None
     if base_idx < len(periods) - 1:
@@ -1095,7 +1404,7 @@ def build_forecast_payload(
             elif "1Q" in last_p or "1분기" in last_p:
                 interim_frac = 0.25
 
-    default_g1_global = round(max(-30.0, min(80.0, cons_rev_g * 100.0)), 1) if cons_rev_g is not None else 10.0
+    default_g1_global = round(max(-20.0, min(60.0, prop_cons_rev_g * 100.0)), 1) if prop_cons_rev_g is not None else 8.0
     base_tot_opm = data["total"]["opm"][base_idx] if data["total"]["opm"][base_idx] is not None else 12.0
 
     seg_inputs = []
@@ -1107,22 +1416,26 @@ def build_forecast_payload(
             b_rev = non_null[-1] if non_null else 0.0
         seg_base_sum += max(0.0, b_rev)
 
-        # FY1 성장률 초기값
         g1 = default_g1_global
         if interim_idx is not None and interim_frac and b_rev > 0:
             int_rev = seg["revenue"][interim_idx]
             if int_rev is not None and int_rev > 0:
                 ann_est = int_rev / interim_frac
-                g1 = round(max(-40.0, min(180.0, (ann_est / b_rev - 1.0) * 100.0)), 1)
-        g2 = round(max(-15.0, min(25.0, g1 * 0.45 if g1 > 20 else g1 * 0.75)), 1)
-        g3 = round(max(-10.0, min(18.0, g2 * 0.75)), 1)
+                g1 = round(max(-30.0, min(250.0, (ann_est / b_rev - 1.0) * 100.0)), 1)
+        g2 = round(max(-15.0, min(30.0, g1 * 0.4 if g1 > 25 else g1 * 0.75)), 1)
+        g3 = round(max(-10.0, min(18.0, g2 * 0.7)), 1)
 
-        # OPM 초기값 (최신 분기 -> 기준연도 -> 전사 OPM 순)
-        opm_cur = None
-        if interim_idx is not None and seg.get("opm") and seg["opm"][interim_idx] is not None:
-            opm_cur = seg["opm"][interim_idx]
-        elif seg.get("opm") and seg["opm"][base_idx] is not None:
-            opm_cur = seg["opm"][base_idx]
+        base_seg_opm = seg["opm"][base_idx] if (seg.get("opm") and seg["opm"][base_idx] is not None) else None
+        int_seg_opm = (
+            seg["opm"][interim_idx]
+            if (interim_idx is not None and seg.get("opm") and seg["opm"][interim_idx] is not None)
+            else None
+        )
+        # 기준연도 흑자 사업부가 3Q 추출 잡음으로 갑작스런 음수 OPM이 된 경우 기준연도 OPM 우선 사용
+        if int_seg_opm is not None and not (base_seg_opm is not None and base_seg_opm > 2.0 and int_seg_opm < -2.0):
+            opm_cur = int_seg_opm
+        elif base_seg_opm is not None:
+            opm_cur = base_seg_opm
         else:
             opm_vals = [v for v in (seg.get("opm") or []) if v is not None]
             opm_cur = opm_vals[-1] if opm_vals else base_tot_opm
@@ -1135,7 +1448,6 @@ def build_forecast_payload(
             "opm": [opm1, opm1, opm1],
         })
 
-    # 내부거래 제거·기타 조정 비율 (기준연도 전사 매출 vs 사업부 합계 차이)
     base_tot_rev = data["total"]["revenue"][base_idx]
     elim_pct = 0.0
     if base_tot_rev and seg_base_sum > 0:
@@ -1148,11 +1460,13 @@ def build_forecast_payload(
         default_mult = round(float(target_mult_prop), 2)
     elif default_val_mode == "Fwd PBR":
         default_mult = round(float(pbr_cur or 1.5), 2)
+    elif cons_tp and cons_eps[0] and cons_eps[0] > 0:
+        default_mult = round(float(cons_tp) / float(cons_eps[0]), 1)
     else:
         default_mult = round(float(fwd_per_cur or per_cur or 12.0), 1)
 
     return {
-        "storage_key": f"eq_fc_{market}_{ticker}_{base_yr}",
+        "storage_key": f"eq_fc_v2_{market}_{ticker}_{base_yr}",
         "company": name,
         "market": market,
         "ticker": ticker,
@@ -1162,16 +1476,26 @@ def build_forecast_payload(
         "price": price,
         "shares_m": round(shares / 1e6, 2),
         "latest_bps": round(latest_bps, 2) if latest_bps is not None else None,
-        "cons_eps_fy1": cons_eps_fy1,
-        "cons_eps_fy2": cons_eps_fy2,
-        "cons_tp": cons_tp,
         "base_yr": str(base_yr),
         "hist_years": hist_years,
         "hist_rev": hist_rev,
         "hist_op": hist_op,
         "hist_opm": hist_opm,
         "hist_eps": hist_eps,
-        "est_years": [f"{base_yr + 1}E", f"{base_yr + 2}E", f"{base_yr + 3}E"],
+        "hist_bps": hist_bps,
+        "est_years": est_years,
+        "consensus": {
+            "source": cons_source,
+            "tp": cons_tp,
+            "recomm_mean": naver_cons.get("recomm_mean"),
+            "rev": cons_rev,
+            "op": cons_op,
+            "opm": cons_opm,
+            "eps": cons_eps,
+            "bps": cons_bps,
+            "per": cons_per,
+            "pbr": cons_pbr,
+        },
         "default_val_mode": default_val_mode,
         "default_mult": default_mult,
         "default_tax_pct": eff_tax_pct,
@@ -1199,12 +1523,25 @@ FORECAST_HTML_TEMPLATE = """<!doctype html>
 
   .topbar {
     display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
-    gap: 8px; padding-bottom: 4px; border-bottom: 1px solid #2b2b2b;
+    gap: 8px; padding-bottom: 6px; border-bottom: 1px solid #2b2b2b;
   }
   .tb-left { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
   .tb-title { font-size: 14px; font-weight: 700; color: #f8fafc; }
   .tb-sub { font-size: 11px; color: #9ca3af; }
-  .tb-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+  .tb-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+
+  .seg-switch {
+    display: inline-flex; background: #141414; border: 1px solid #374151;
+    border-radius: 7px; padding: 2px; gap: 2px;
+  }
+  .mode-btn {
+    background: transparent; color: #9ca3af; border: none; border-radius: 5px;
+    padding: 4px 12px; font-size: 11.5px; font-weight: 700; cursor: pointer;
+    transition: all 0.14s ease;
+  }
+  .mode-btn:hover { color: #f3f4f6; }
+  .mode-btn.active.cons { background: #064e3b; color: #6ee7b7; }
+  .mode-btn.active.cust { background: #1e3a5f; color: #93c5fd; }
 
   .btn {
     background: #262626; color: #d1d5db; border: 1px solid #374151;
@@ -1212,9 +1549,11 @@ FORECAST_HTML_TEMPLATE = """<!doctype html>
     transition: all 0.12s ease;
   }
   .btn:hover { background: #303030; color: #fff; border-color: #6b7280; }
-  .btn.active { background: #334155; color: #f8fafc; border-color: #60a5fa; }
+  .btn.accent { background: #1f2937; color: #6ee7b7; border-color: #10b981; }
+  .btn.accent:hover { background: #065f46; color: #fff; }
   .btn.copy { background: #1e3a5f; color: #dbeafe; border-color: #3b82f6; }
   .btn.copy:hover { background: #2563eb; color: #fff; }
+  .hidden { display: none !important; }
 
   .kpis {
     display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px;
@@ -1229,6 +1568,8 @@ FORECAST_HTML_TEMPLATE = """<!doctype html>
   .kpi-sub { font-size: 11px; color: #9ca3af; }
   .pos { color: #34d399; font-weight: 600; }
   .neg { color: #f87171; font-weight: 600; }
+  .mint { color: #6ee7b7; font-weight: 600; }
+  .sky { color: #93c5fd; font-weight: 600; }
 
   .charts {
     display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px;
@@ -1243,6 +1584,8 @@ FORECAST_HTML_TEMPLATE = """<!doctype html>
     gap: 6px; margin-bottom: 4px;
   }
   .card-title { font-size: 12.5px; font-weight: 700; color: #f3f4f6; }
+  .legend-inline { display: flex; gap: 8px; align-items: center; font-size: 10.5px; color: #9ca3af; }
+  .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 3px; }
   .tabs { display: flex; gap: 4px; }
   .tab-btn {
     background: #262626; color: #9ca3af; border: 1px solid #374151;
@@ -1267,13 +1610,17 @@ FORECAST_HTML_TEMPLATE = """<!doctype html>
     background: #1e1e1e; border: 1px solid #2b2b2b; border-radius: 9px;
     padding: 8px 10px; overflow-x: auto;
   }
+  .tbl-note {
+    display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap;
+    gap: 6px; margin-bottom: 6px; font-size: 11px; color: #9ca3af;
+  }
   table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
   th {
-    color: #9ca3af; font-weight: 600; text-align: right; padding: 5px 6px;
+    color: #9ca3af; font-weight: 600; text-align: right; padding: 5px 8px;
     border-bottom: 1px solid #2f2f2f; white-space: nowrap; font-size: 10.5px;
   }
   th:first-child, td:first-child { text-align: left; }
-  td { padding: 4px 6px; border-bottom: 1px solid #252525; text-align: right; white-space: nowrap; }
+  td { padding: 5px 8px; border-bottom: 1px solid #252525; text-align: right; white-space: nowrap; }
   tr.tot-row td {
     border-top: 1.5px solid #3f3f46; border-bottom: none;
     font-weight: 700; color: #f8fafc; padding-top: 7px; background: #222226;
@@ -1291,38 +1638,40 @@ FORECAST_HTML_TEMPLATE = """<!doctype html>
 <div class="wrap">
   <div class="topbar">
     <div class="tb-left">
-      <span class="tb-title" id="hdr-title">향후 이익 추정 시뮬레이터</span>
+      <span class="tb-title" id="hdr-title">향후 이익 추정</span>
       <span class="tb-sub" id="hdr-sub"></span>
     </div>
     <div class="tb-actions">
-      <button class="btn active" id="sc-base" onclick="applyScenario('base')">Base</button>
-      <button class="btn" id="sc-bull" onclick="applyScenario('bull')">Bull</button>
-      <button class="btn" id="sc-bear" onclick="applyScenario('bear')">Bear</button>
-      <button class="btn" onclick="resetDefaults()">초기화</button>
+      <div class="seg-switch">
+        <button class="mode-btn cons active" id="mode-cons" onclick="setMode('consensus')">📊 컨센서스</button>
+        <button class="mode-btn cust" id="mode-cust" onclick="setMode('custom')">✏️ 커스텀</button>
+      </div>
+      <button class="btn accent hidden" id="btn-fit-cons" onclick="fitCustomToConsensus()">⚡ 컨센서스 기준 채우기</button>
+      <button class="btn hidden" id="btn-reset" onclick="resetCustomDefaults()">초기화</button>
       <button class="btn copy" id="copy-btn" onclick="copyToNotion()">📋 노션 표 복사</button>
     </div>
   </div>
 
   <div class="kpis">
     <div class="kpi">
-      <div class="kpi-lbl">내 목표주가 (Target Price)</div>
-      <div class="kpi-val" id="kpi-tp">-</div>
-      <div class="kpi-sub" id="kpi-upside">-</div>
+      <div class="kpi-lbl" id="kpi-1-lbl">목표주가</div>
+      <div class="kpi-val" id="kpi-1-val">-</div>
+      <div class="kpi-sub" id="kpi-1-sub">-</div>
     </div>
     <div class="kpi">
-      <div class="kpi-lbl" id="kpi-eps-lbl">내 추정 EPS (FY1 / FY2)</div>
-      <div class="kpi-val" id="kpi-eps">-</div>
-      <div class="kpi-sub" id="kpi-fper">-</div>
+      <div class="kpi-lbl" id="kpi-2-lbl">추정 EPS</div>
+      <div class="kpi-val" id="kpi-2-val">-</div>
+      <div class="kpi-sub" id="kpi-2-sub">-</div>
     </div>
     <div class="kpi">
-      <div class="kpi-lbl">컨센서스 괴리 (Cons Gap)</div>
-      <div class="kpi-val" id="kpi-gap">-</div>
-      <div class="kpi-sub" id="kpi-cons-ref">-</div>
+      <div class="kpi-lbl" id="kpi-3-lbl">커스텀 vs 컨센서스 괴리</div>
+      <div class="kpi-val" id="kpi-3-val">-</div>
+      <div class="kpi-sub" id="kpi-3-sub">-</div>
     </div>
     <div class="kpi">
-      <div class="kpi-lbl" id="kpi-op-lbl">FY1 추정 매출 · 영업이익</div>
-      <div class="kpi-val" id="kpi-op">-</div>
-      <div class="kpi-sub" id="kpi-opm">-</div>
+      <div class="kpi-lbl" id="kpi-4-lbl">FY1 매출 · 영업이익</div>
+      <div class="kpi-val" id="kpi-4-val">-</div>
+      <div class="kpi-sub" id="kpi-4-sub">-</div>
     </div>
   </div>
 
@@ -1330,24 +1679,41 @@ FORECAST_HTML_TEMPLATE = """<!doctype html>
     <div class="card">
       <div class="card-hdr">
         <span class="card-title" id="rev-chart-title">전사 매출 추이 & 추정</span>
-        <span class="tb-sub">실선: 확정 · 점선: 내 추정</span>
+        <div class="legend-inline">
+          <span><span class="dot" style="background:#e07a5f"></span>확정</span>
+          <span><span class="dot" style="background:#34d399"></span>컨센서스</span>
+          <span id="leg-cust-rev"><span class="dot" style="background:#60a5fa"></span>커스텀</span>
+        </div>
       </div>
       <div class="plot" id="plot-rev"></div>
     </div>
     <div class="card">
       <div class="card-hdr">
-        <span class="card-title" id="prof-chart-title">전사 수익성 & EPS 추정</span>
+        <span class="card-title">전사 수익성 & EPS 추정</span>
         <div class="tabs">
           <button class="tab-btn active" id="ptab-0" onclick="setRightTab(0)">OP</button>
           <button class="tab-btn" id="ptab-1" onclick="setRightTab(1)">OPM</button>
-          <button class="tab-btn" id="ptab-2" onclick="setRightTab(2)">EPS vs 컨센</button>
+          <button class="tab-btn" id="ptab-2" onclick="setRightTab(2)">EPS</button>
         </div>
       </div>
       <div class="plot" id="plot-prof"></div>
     </div>
   </div>
 
-  <div class="ctrl-bar">
+  <!-- 컨센서스 모드 전용 표 -->
+  <div class="tbl-wrap" id="panel-consensus">
+    <div class="tbl-note">
+      <span id="cons-src-badge">출처: 네이버 증권 컨센서스</span>
+      <span>직접 추정하려면 우측 상단 <b class="sky">[✏️ 커스텀]</b> 탭으로 전환하세요.</span>
+    </div>
+    <table>
+      <thead><tr id="cons-tbl-head"></tr></thead>
+      <tbody id="cons-tbl-body"></tbody>
+    </table>
+  </div>
+
+  <!-- 커스텀 모드 전용 컨트롤 + 사업부 입력표 -->
+  <div class="ctrl-bar hidden" id="panel-custom-ctrl">
     <div class="ctrl-item">
       <label>평가방식</label>
       <select id="in-valmode" onchange="onGlobalChange()">
@@ -1380,23 +1746,23 @@ FORECAST_HTML_TEMPLATE = """<!doctype html>
     </div>
   </div>
 
-  <div class="tbl-wrap">
+  <div class="tbl-wrap hidden" id="panel-custom-tbl">
     <table>
-      <thead>
-        <tr id="tbl-head"></tr>
-      </thead>
-      <tbody id="tbl-body"></tbody>
+      <thead><tr id="cust-tbl-head"></tr></thead>
+      <tbody id="cust-tbl-body"></tbody>
     </table>
   </div>
 </div>
 
 <script>
 const CFG = __DATA_JSON__;
+const CONS = CFG.consensus;
 let rightTab = 0;
 let lastCalc = null;
 
 function cloneDefaultState() {
   return {
+    activeMode: 'consensus',
     valMode: CFG.default_val_mode,
     basisIdx: 0,
     mult: CFG.default_mult,
@@ -1418,7 +1784,7 @@ try {
   if (saved) {
     const parsed = JSON.parse(saved);
     if (parsed && Array.isArray(parsed.segs) && parsed.segs.length === CFG.segments.length) {
-      STATE = parsed;
+      STATE = { ...cloneDefaultState(), ...parsed };
     }
   }
 } catch (e) {}
@@ -1445,6 +1811,11 @@ function fmtPct(v, signed = false) {
   return sign + v.toFixed(1) + "%";
 }
 
+function fmtMult(v) {
+  if (v === null || v === undefined || !isFinite(v)) return "-";
+  return v.toFixed(1) + "x";
+}
+
 function syncControlsFromState() {
   document.getElementById("in-valmode").value = STATE.valMode;
   document.getElementById("in-basis").value = String(STATE.basisIdx);
@@ -1455,15 +1826,71 @@ function syncControlsFromState() {
   document.getElementById("in-shares").value = STATE.sharesM;
 }
 
-function renderTableSkeleton() {
+function setMode(mode) {
+  STATE.activeMode = mode;
+  saveState();
+  const isCons = mode === 'consensus';
+  document.getElementById("mode-cons").classList.toggle("active", isCons);
+  document.getElementById("mode-cust").classList.toggle("active", !isCons);
+  document.getElementById("panel-consensus").classList.toggle("hidden", !isCons);
+  document.getElementById("panel-custom-ctrl").classList.toggle("hidden", isCons);
+  document.getElementById("panel-custom-tbl").classList.toggle("hidden", isCons);
+  document.getElementById("btn-fit-cons").classList.toggle("hidden", isCons);
+  document.getElementById("btn-reset").classList.toggle("hidden", isCons);
+  document.getElementById("leg-cust-rev").classList.toggle("hidden", isCons);
+  updateUI();
+}
+
+function renderStaticHeadersAndTables() {
   const [y1, y2, y3] = CFG.est_years;
-  document.getElementById("hdr-title").textContent = `${CFG.company} (${CFG.ticker}) 향후 이익 추정 시뮬레이터`;
+  document.getElementById("hdr-title").textContent = `${CFG.company} (${CFG.ticker}) 향후 이익 추정`;
   document.getElementById("hdr-sub").textContent = `단위: ${CFG.unit} | 현재가: ${fmtPrice(CFG.price)} | 기준연도: ${CFG.base_yr}A`;
   document.getElementById("rev-chart-title").textContent = `전사 매출 추이 & 추정 (${CFG.unit})`;
   document.getElementById("opt-fy1").textContent = `FY1 (${y1})`;
   document.getElementById("opt-fy2").textContent = `FY2 (${y2})`;
+  document.getElementById("cons-src-badge").innerHTML = `출처: <b class="mint">${CONS.source}</b>` + (CONS.recomm_mean ? ` · 투자의견 ${CONS.recomm_mean.toFixed(2)}/5.0` : "");
 
-  document.getElementById("tbl-head").innerHTML = `
+  // 1) 컨센서스 전용 표
+  const baseRev = CFG.hist_rev[CFG.hist_rev.length - 1];
+  const baseOp = CFG.hist_op[CFG.hist_op.length - 1];
+  const baseOpm = CFG.hist_opm[CFG.hist_opm.length - 1];
+  const baseEps = CFG.hist_eps[CFG.hist_eps.length - 1];
+  const baseBps = CFG.hist_bps[CFG.hist_bps.length - 1] ?? CFG.latest_bps;
+
+  const consYoY = [0, 1, 2].map(i => {
+    const prev = i === 0 ? baseRev : CONS.rev[i - 1];
+    const cur = CONS.rev[i];
+    return (prev && prev > 0 && cur !== null) ? ((cur - prev) / prev) * 100.0 : null;
+  });
+
+  document.getElementById("cons-tbl-head").innerHTML = `
+    <th>구분 (컨센서스 전사 기준)</th>
+    <th>${CFG.base_yr}A (확정)</th>
+    <th class="mint">${y1} (컨센)</th>
+    <th class="mint">${y2} (컨센)</th>
+    <th class="mint">${y3} (컨센)</th>
+  `;
+  const consRows = [
+    ["매출액 (" + CFG.unit + ")", fmtMoney(baseRev), ...CONS.rev.map(fmtMoney)],
+    ["매출 성장률 (YoY)", "-", ...consYoY.map(v => fmtPct(v, true))],
+    ["영업이익 (" + CFG.unit + ")", fmtMoney(baseOp), ...CONS.op.map(fmtMoney)],
+    ["영업이익률 (OPM)", fmtPct(baseOpm), ...CONS.opm.map(v => fmtPct(v))],
+    ["EPS", fmtPrice(baseEps), ...CONS.eps.map(fmtPrice)],
+    ["BPS", fmtPrice(baseBps), ...CONS.bps.map(fmtPrice)],
+    ["PER (현재가 기준)", (CFG.price && baseEps > 0) ? fmtMult(CFG.price / baseEps) : "-", ...CONS.per.map(fmtMult)],
+  ];
+  document.getElementById("cons-tbl-body").innerHTML = consRows.map((r, ri) => `
+    <tr class="${ri === 0 || ri === 2 || ri === 4 ? 'seg-name' : ''}">
+      <td>${r[0]}</td>
+      <td class="muted">${r[1]}</td>
+      <td class="mint">${r[2]}</td>
+      <td class="mint">${r[3]}</td>
+      <td class="mint">${r[4]}</td>
+    </tr>
+  `).join("");
+
+  // 2) 커스텀 전용 표
+  document.getElementById("cust-tbl-head").innerHTML = `
     <th>사업부문</th>
     <th>${CFG.base_yr}A 매출</th>
     <th>${y1} 성장%</th><th>${y1} OPM%</th>
@@ -1472,7 +1899,10 @@ function renderTableSkeleton() {
     <th>${y1} 매출</th><th>${y1} OP</th>
     <th>${y2} 매출</th><th>${y2} OP</th>
   `;
+  renderCustomTableRows();
+}
 
+function renderCustomTableRows() {
   const rowsHtml = STATE.segs.map((s, si) => `
     <tr>
       <td class="seg-name">${s.name}</td>
@@ -1501,7 +1931,7 @@ function renderTableSkeleton() {
       <td id="tot-o1">-</td>
     </tr>
   `;
-  document.getElementById("tbl-body").innerHTML = rowsHtml;
+  document.getElementById("cust-tbl-body").innerHTML = rowsHtml;
 }
 
 function onCellInput(el) {
@@ -1510,8 +1940,8 @@ function onCellInput(el) {
   const yi = Number(el.dataset.yi);
   const v = parseFloat(el.value);
   STATE.segs[si][k][yi] = isFinite(v) ? v : 0;
-  clearScenarioActive();
-  recalcAndRender();
+  saveState();
+  updateUI();
 }
 
 function onGlobalChange() {
@@ -1526,41 +1956,63 @@ function onGlobalChange() {
   if (isFinite(el)) STATE.elimPct = el;
   if (isFinite(sh) && sh > 0) STATE.sharesM = sh;
   document.getElementById("in-mult").step = STATE.valMode === "Fwd PBR" ? "0.1" : "0.5";
-  recalcAndRender();
+  saveState();
+  updateUI();
 }
 
-function clearScenarioActive() {
-  ["sc-base", "sc-bull", "sc-bear"].forEach(id => document.getElementById(id).classList.remove("active"));
-}
+function fitCustomToConsensus() {
+  const elimMult = 1.0 + (STATE.elimPct / 100.0);
+  const taxKeep = Math.max(0.1, 1.0 - (STATE.taxPct / 100.0));
+  const shares = Math.max(STATE.sharesM * 1e6, 1.0);
 
-function applyScenario(mode) {
-  const base = cloneDefaultState();
-  const gDelta = mode === "bull" ? 5.0 : (mode === "bear" ? -5.0 : 0.0);
-  const opmDelta = mode === "bull" ? 2.0 : (mode === "bear" ? -2.0 : 0.0);
-  const mFactor = mode === "bull" ? 1.15 : (mode === "bear" ? 0.85 : 1.0);
+  let prevSegRevs = STATE.segs.map(s => Math.max(s.base_rev, 0.01));
+  for (let y = 0; y < 3; y++) {
+    let rawRevs = STATE.segs.map((s, si) => prevSegRevs[si] * (1.0 + s.g[y] / 100.0));
+    const curTotRev = rawRevs.reduce((a, b) => a + b, 0) * elimMult;
 
-  STATE.segs = base.segs.map(s => ({
-    name: s.name,
-    base_rev: s.base_rev,
-    g: s.g.map(v => Number((v + gDelta).toFixed(1))),
-    opm: s.opm.map(v => Number((v + opmDelta).toFixed(1)))
-  }));
-  STATE.mult = Number((base.mult * mFactor).toFixed(STATE.valMode === "Fwd PBR" ? 2 : 1));
+    if (CONS.rev[y] && CONS.rev[y] > 0 && curTotRev > 0) {
+      const ratio = CONS.rev[y] / curTotRev;
+      rawRevs = rawRevs.map((r, si) => {
+        const adj = r * ratio;
+        STATE.segs[si].g[y] = Number((((adj / prevSegRevs[si]) - 1.0) * 100.0).toFixed(1));
+        return adj;
+      });
+    }
+
+    let targetOp = CONS.op[y];
+    if (targetOp === null && CONS.eps[y] !== null) {
+      targetOp = ((CONS.eps[y] * shares) / CFG.unit_mult) / taxKeep;
+    }
+    const segSumRev = rawRevs.reduce((a, b) => a + b, 0);
+    if (targetOp !== null && segSumRev > 0) {
+      const curOp = rawRevs.reduce((a, r, si) => a + r * (STATE.segs[si].opm[y] / 100.0), 0);
+      const deltaOpm = ((targetOp - curOp) / segSumRev) * 100.0;
+      STATE.segs.forEach(s => {
+        s.opm[y] = Number(Math.max(-50.0, Math.min(85.0, s.opm[y] + deltaOpm)).toFixed(1));
+      });
+    }
+    prevSegRevs = rawRevs;
+  }
+
+  const c = computeCustomModel();
+  const bVal = STATE.valMode === "Fwd PBR" ? c.estBps[STATE.basisIdx] : c.estEps[STATE.basisIdx];
+  if (CONS.tp && CONS.tp > 0 && bVal > 0) {
+    STATE.mult = Number((CONS.tp / bVal).toFixed(STATE.valMode === "Fwd PBR" ? 2 : 1));
+  }
+  saveState();
   syncControlsFromState();
-  renderTableSkeleton();
-  clearScenarioActive();
-  document.getElementById("sc-" + mode).classList.add("active");
-  recalcAndRender();
+  renderCustomTableRows();
+  updateUI();
 }
 
-function resetDefaults() {
+function resetCustomDefaults() {
+  const modeKeep = STATE.activeMode;
   STATE = cloneDefaultState();
+  STATE.activeMode = modeKeep;
   try { localStorage.removeItem(CFG.storage_key); } catch (e) {}
   syncControlsFromState();
-  renderTableSkeleton();
-  clearScenarioActive();
-  document.getElementById("sc-base").classList.add("active");
-  recalcAndRender();
+  renderCustomTableRows();
+  updateUI();
 }
 
 function setRightTab(idx) {
@@ -1569,14 +2021,13 @@ function setRightTab(idx) {
   renderCharts();
 }
 
-function computeModel() {
+function computeCustomModel() {
   const elimMult = 1.0 + (STATE.elimPct / 100.0);
   const taxKeep = 1.0 - (STATE.taxPct / 100.0);
   const shares = Math.max(STATE.sharesM * 1e6, 1.0);
 
   const segProj = STATE.segs.map(s => {
-    const revs = [];
-    const ops = [];
+    const revs = [], ops = [];
     let prev = s.base_rev;
     for (let y = 0; y < 3; y++) {
       const r = prev * (1.0 + s.g[y] / 100.0);
@@ -1594,11 +2045,10 @@ function computeModel() {
   const estNi = estOp.map(o => o > 0 ? o * taxKeep : o);
   const estEps = estNi.map(ni => (ni * CFG.unit_mult) / shares);
 
-  const baseBps = CFG.latest_bps || 0;
+  let curBps = CFG.latest_bps || 0;
   const estBps = [];
-  let curBps = baseBps;
   for (let y = 0; y < 3; y++) {
-    curBps = curBps + estEps[y] * 0.75; // 사내유보율 75% 가정
+    curBps = curBps + estEps[y] * 0.75;
     estBps.push(curBps);
   }
 
@@ -1608,27 +2058,26 @@ function computeModel() {
   const upside = (tp !== null && CFG.price && CFG.price > 0) ? ((tp - CFG.price) / CFG.price) * 100.0 : null;
   const impliedFper = (CFG.price && estEps[0] > 0) ? CFG.price / estEps[0] : null;
 
-  const consEpsRef = bIdx === 0 ? CFG.cons_eps_fy1 : CFG.cons_eps_fy2;
+  const consEpsRef = CONS.eps[bIdx];
   const epsGap = (consEpsRef && Math.abs(consEpsRef) > 0) ? ((estEps[bIdx] - consEpsRef) / Math.abs(consEpsRef)) * 100.0 : null;
-  const tpGap = (tp !== null && CFG.cons_tp && CFG.cons_tp > 0) ? ((tp - CFG.cons_tp) / CFG.cons_tp) * 100.0 : null;
+  const tpGap = (tp !== null && CONS.tp && CONS.tp > 0) ? ((tp - CONS.tp) / CONS.tp) * 100.0 : null;
 
   return { segProj, estRev, estOp, estOpm, estNi, estEps, estBps, tp, upside, impliedFper, epsGap, tpGap };
 }
 
-function recalcAndRender() {
-  saveState();
-  lastCalc = computeModel();
+function updateUI() {
+  lastCalc = computeCustomModel();
   const c = lastCalc;
   const [y1, y2] = CFG.est_years;
+  const histLastRev = CFG.hist_rev[CFG.hist_rev.length - 1];
 
+  // 커스텀 표 셀 업데이트
   c.segProj.forEach((sp, si) => {
     document.getElementById(`c-r0-${si}`).textContent = fmtMoney(sp.revs[0]);
     document.getElementById(`c-o0-${si}`).textContent = fmtMoney(sp.ops[0]);
     document.getElementById(`c-r1-${si}`).textContent = fmtMoney(sp.revs[1]);
     document.getElementById(`c-o1-${si}`).textContent = fmtMoney(sp.ops[1]);
   });
-
-  const histLastRev = CFG.hist_rev[CFG.hist_rev.length - 1];
   document.getElementById("tot-base").textContent = fmtMoney(histLastRev);
   [0, 1, 2].forEach(y => {
     const prevR = y === 0 ? histLastRev : c.estRev[y - 1];
@@ -1640,37 +2089,61 @@ function recalcAndRender() {
   document.getElementById("tot-r1").textContent = fmtMoney(c.estRev[1]);
   document.getElementById("tot-o1").textContent = fmtMoney(c.estOp[1]);
 
-  // KPI cards
-  document.getElementById("kpi-tp").textContent = fmtPrice(c.tp);
-  const upEl = document.getElementById("kpi-upside");
-  if (c.upside !== null) {
-    upEl.innerHTML = `현재가 대비 <span class="${c.upside >= 0 ? 'pos' : 'neg'}">${fmtPct(c.upside, true)}</span> (${STATE.valMode} ${STATE.mult}x)`;
+  // 모드별 KPI 4칸 업데이트
+  if (STATE.activeMode === 'consensus') {
+    const consUp = (CONS.tp && CFG.price > 0) ? ((CONS.tp - CFG.price) / CFG.price) * 100.0 : null;
+    const consTpPer = (CONS.tp && CONS.eps[0] > 0) ? CONS.tp / CONS.eps[0] : null;
+    document.getElementById("kpi-1-lbl").textContent = "시장 컨센서스 목표주가";
+    document.getElementById("kpi-1-val").textContent = fmtPrice(CONS.tp);
+    document.getElementById("kpi-1-sub").innerHTML = consUp !== null
+      ? `현재가 대비 <span class="${consUp >= 0 ? 'pos' : 'neg'}">${fmtPct(consUp, true)}</span>` + (consTpPer ? ` (목표 PER ${consTpPer.toFixed(1)}x)` : "")
+      : CONS.source;
+
+    document.getElementById("kpi-2-lbl").textContent = `컨센서스 EPS (${y1} / ${y2})`;
+    document.getElementById("kpi-2-val").textContent = `${fmtPrice(CONS.eps[0])} / ${fmtPrice(CONS.eps[1])}`;
+    document.getElementById("kpi-2-sub").textContent = CONS.per[0] ? `현재가 기준 Fwd PER ${CONS.per[0].toFixed(1)}x` : "-";
+
+    document.getElementById("kpi-3-lbl").textContent = "내 커스텀 vs 컨센서스 괴리";
+    if (c.epsGap !== null) {
+      document.getElementById("kpi-3-val").innerHTML = `<span class="${c.epsGap >= 0 ? 'pos' : 'neg'}">${fmtPct(c.epsGap, true)}</span> <span class="muted" style="font-size:11px">(EPS)</span>`;
+    } else if (c.tpGap !== null) {
+      document.getElementById("kpi-3-val").innerHTML = `<span class="${c.tpGap >= 0 ? 'pos' : 'neg'}">${fmtPct(c.tpGap, true)}</span> <span class="muted" style="font-size:11px">(TP)</span>`;
+    } else {
+      document.getElementById("kpi-3-val").textContent = "-";
+    }
+    document.getElementById("kpi-3-sub").textContent = `커스텀 목표주가 ${fmtPrice(c.tp)} · EPS ${fmtPrice(c.estEps[0])}`;
+
+    document.getElementById("kpi-4-lbl").textContent = `컨센서스 ${y1} 매출 · 영업이익`;
+    document.getElementById("kpi-4-val").textContent = `${fmtMoney(CONS.rev[0])} / ${fmtMoney(CONS.op[0])} ${CFG.unit}`;
+    document.getElementById("kpi-4-sub").textContent = `${y1} OPM ${fmtPct(CONS.opm[0])} → ${y2} OPM ${fmtPct(CONS.opm[1])}`;
   } else {
-    upEl.textContent = `${STATE.valMode} ${STATE.mult}x`;
+    document.getElementById("kpi-1-lbl").textContent = "커스텀 목표주가 (내 산출)";
+    document.getElementById("kpi-1-val").textContent = fmtPrice(c.tp);
+    document.getElementById("kpi-1-sub").innerHTML = c.upside !== null
+      ? `현재가 대비 <span class="${c.upside >= 0 ? 'pos' : 'neg'}">${fmtPct(c.upside, true)}</span> (${STATE.valMode} ${STATE.mult}x)`
+      : `${STATE.valMode} ${STATE.mult}x`;
+
+    document.getElementById("kpi-2-lbl").textContent = `커스텀 EPS (${y1} / ${y2})`;
+    document.getElementById("kpi-2-val").textContent = `${fmtPrice(c.estEps[0])} / ${fmtPrice(c.estEps[1])}`;
+    document.getElementById("kpi-2-sub").textContent = c.impliedFper ? `내 기준 Fwd PER ${c.impliedFper.toFixed(1)}x` : "-";
+
+    document.getElementById("kpi-3-lbl").textContent = "컨센서스 대비 괴리 (Cons Gap)";
+    if (c.epsGap !== null) {
+      document.getElementById("kpi-3-val").innerHTML = `<span class="${c.epsGap >= 0 ? 'pos' : 'neg'}">${fmtPct(c.epsGap, true)}</span> <span class="muted" style="font-size:11px">(EPS)</span>`;
+    } else if (c.tpGap !== null) {
+      document.getElementById("kpi-3-val").innerHTML = `<span class="${c.tpGap >= 0 ? 'pos' : 'neg'}">${fmtPct(c.tpGap, true)}</span> <span class="muted" style="font-size:11px">(TP)</span>`;
+    } else {
+      document.getElementById("kpi-3-val").textContent = "컨센서스 없음";
+    }
+    const refs = [];
+    if (CONS.eps[0]) refs.push(`컨센 EPS ${fmtPrice(CONS.eps[0])}`);
+    if (CONS.tp) refs.push(`컨센 TP ${fmtPrice(CONS.tp)}`);
+    document.getElementById("kpi-3-sub").textContent = refs.join(" · ") || CONS.source;
+
+    document.getElementById("kpi-4-lbl").textContent = `커스텀 ${y1} 매출 · 영업이익`;
+    document.getElementById("kpi-4-val").textContent = `${fmtMoney(c.estRev[0])} / ${fmtMoney(c.estOp[0])} ${CFG.unit}`;
+    document.getElementById("kpi-4-sub").textContent = `${y1} OPM ${c.estOpm[0].toFixed(1)}% → ${y2} OPM ${c.estOpm[1].toFixed(1)}%`;
   }
-
-  document.getElementById("kpi-eps-lbl").textContent = `내 추정 EPS (${y1} / ${y2})`;
-  document.getElementById("kpi-eps").textContent = `${fmtPrice(c.estEps[0])} / ${fmtPrice(c.estEps[1])}`;
-  document.getElementById("kpi-fper").textContent = c.impliedFper
-    ? `내 기준 Fwd PER ${c.impliedFper.toFixed(1)}x`
-    : (CFG.latest_bps ? `FY1 추정 BPS ${fmtPrice(c.estBps[0])}` : "-");
-
-  const gapEl = document.getElementById("kpi-gap");
-  if (c.epsGap !== null) {
-    gapEl.innerHTML = `<span class="${c.epsGap >= 0 ? 'pos' : 'neg'}">${fmtPct(c.epsGap, true)}</span> <span class="muted" style="font-size:11px">(EPS)</span>`;
-  } else if (c.tpGap !== null) {
-    gapEl.innerHTML = `<span class="${c.tpGap >= 0 ? 'pos' : 'neg'}">${fmtPct(c.tpGap, true)}</span> <span class="muted" style="font-size:11px">(TP)</span>`;
-  } else {
-    gapEl.textContent = "컨센서스 없음";
-  }
-  const refParts = [];
-  if (CFG.cons_eps_fy1) refParts.push(`컨센 EPS ${fmtPrice(CFG.cons_eps_fy1)}`);
-  if (CFG.cons_tp) refParts.push(`컨센 TP ${fmtPrice(CFG.cons_tp)}`);
-  document.getElementById("kpi-cons-ref").textContent = refParts.join(" · ") || "컨센서스 미제공 종목";
-
-  document.getElementById("kpi-op-lbl").textContent = `${y1} 추정 매출 · 영업이익`;
-  document.getElementById("kpi-op").textContent = `${fmtMoney(c.estRev[0])} / ${fmtMoney(c.estOp[0])} ${CFG.unit}`;
-  document.getElementById("kpi-opm").textContent = `${y1} OPM ${c.estOpm[0].toFixed(1)}% → ${y2} OPM ${c.estOpm[1].toFixed(1)}%`;
 
   renderCharts();
 }
@@ -1678,6 +2151,7 @@ function recalcAndRender() {
 function renderCharts() {
   const c = lastCalc;
   if (!c) return;
+  const isCons = STATE.activeMode === 'consensus';
   const allLabels = [...CFG.hist_years, ...CFG.est_years];
   const nHist = CFG.hist_years.length;
   const xHist = CFG.hist_years.map((_, i) => i);
@@ -1686,9 +2160,14 @@ function renderCharts() {
 
   // 1) 매출 차트
   const yRevHist = CFG.hist_rev;
-  const yRevEst = [yRevHist[nHist - 1], ...c.estRev];
-  const revVals = [...yRevHist, ...c.estRev].filter(v => v !== null && isFinite(v));
-  const revMax = Math.max(...revVals, 1) * 1.24;
+  const yRevCons = [yRevHist[nHist - 1], ...CONS.rev];
+  const yRevCust = [yRevHist[nHist - 1], ...c.estRev];
+  const revVals = [
+    ...yRevHist,
+    ...CONS.rev.filter(v => v !== null),
+    ...(isCons ? [] : c.estRev)
+  ].filter(v => v !== null && isFinite(v));
+  const revMax = Math.max(...revVals, 1) * 1.25;
 
   const revTraces = [
     {
@@ -1697,15 +2176,32 @@ function renderCharts() {
       cliponaxis: false, fill: 'tozeroy', fillcolor: 'rgba(224,122,95,0.12)',
       line: { color: '#e07a5f', width: 2.2 }, marker: { size: 5, color: '#e07a5f' },
       name: '확정 매출', hovertemplate: '%{text} ' + CFG.unit + '<extra>확정</extra>'
-    },
-    {
-      x: xEst, y: yRevEst, type: 'scatter', mode: 'lines+markers+text',
-      text: ['', ...c.estRev.map(fmtMoney)], textposition: 'top center', textfont: { size: 10.5, color: '#93c5fd' },
-      cliponaxis: false, fill: 'tozeroy', fillcolor: 'rgba(96,165,250,0.10)',
-      line: { color: '#60a5fa', width: 2.2, dash: 'dash' }, marker: { size: 6, color: '#60a5fa' },
-      name: '내 추정', hovertemplate: '%{text} ' + CFG.unit + '<extra>추정</extra>'
     }
   ];
+
+  if (CONS.rev.some(v => v !== null)) {
+    revTraces.push({
+      x: xEst, y: yRevCons, type: 'scatter',
+      mode: isCons ? 'lines+markers+text' : 'lines+markers',
+      text: ['', ...CONS.rev.map(fmtMoney)],
+      textposition: 'top center', textfont: { size: 10.5, color: '#6ee7b7' },
+      cliponaxis: false, connectgaps: false,
+      fill: isCons ? 'tozeroy' : 'none', fillcolor: 'rgba(52,211,153,0.10)',
+      line: { color: '#34d399', width: isCons ? 2.3 : 1.8, dash: isCons ? 'dash' : 'dot' },
+      marker: { size: isCons ? 6 : 5, symbol: 'diamond', color: '#34d399' },
+      name: '컨센서스', hovertemplate: '%{y:,.1f} ' + CFG.unit + '<extra>컨센서스</extra>'
+    });
+  }
+
+  if (!isCons) {
+    revTraces.push({
+      x: xEst, y: yRevCust, type: 'scatter', mode: 'lines+markers+text',
+      text: ['', ...c.estRev.map(fmtMoney)], textposition: 'top center', textfont: { size: 10.5, color: '#93c5fd' },
+      cliponaxis: false, fill: 'tozeroy', fillcolor: 'rgba(96,165,250,0.10)',
+      line: { color: '#60a5fa', width: 2.3, dash: 'dash' }, marker: { size: 6, color: '#60a5fa' },
+      name: '커스텀', hovertemplate: '%{y:,.1f} ' + CFG.unit + '<extra>커스텀</extra>'
+    });
+  }
 
   Plotly.react('plot-rev', revTraces, {
     paper_bgcolor: 'rgba(0,0,0,0)', plot_bgcolor: 'rgba(0,0,0,0)',
@@ -1725,36 +2221,27 @@ function renderCharts() {
   }, { displayModeBar: false, responsive: true });
 
   // 2) 수익성 & EPS 차트
-  let yH, yE, unitSfx = '', fmtFn = fmtMoney, colH = '#f2cc8f', colE = '#60a5fa';
-  const extraTraces = [];
+  let yH, yCons, yCust, unitSfx = '', fmtFn = fmtMoney, colH = '#f2cc8f';
   if (rightTab === 0) {
-    yH = CFG.hist_op; yE = [yH[nHist - 1], ...c.estOp];
+    yH = CFG.hist_op; yCons = [yH[nHist - 1], ...CONS.op]; yCust = [yH[nHist - 1], ...c.estOp];
     unitSfx = CFG.unit === '조원' ? '조' : '';
   } else if (rightTab === 1) {
-    yH = CFG.hist_opm; yE = [yH[nHist - 1], ...c.estOpm];
+    yH = CFG.hist_opm; yCons = [yH[nHist - 1], ...CONS.opm]; yCust = [yH[nHist - 1], ...c.estOpm];
     unitSfx = '%'; fmtFn = v => v !== null && isFinite(v) ? v.toFixed(1) + '%' : '';
     colH = '#81b29a';
   } else {
-    yH = CFG.hist_eps; yE = [yH[nHist - 1], ...c.estEps];
+    yH = CFG.hist_eps; yCons = [yH[nHist - 1], ...CONS.eps]; yCust = [yH[nHist - 1], ...c.estEps];
     fmtFn = v => v !== null && isFinite(v)
       ? (CFG.currency === 'KRW' ? Math.round(v).toLocaleString('en-US') : v.toFixed(2))
       : '';
     colH = '#c084fc';
-    const cx = [], cy = [];
-    if (CFG.cons_eps_fy1) { cx.push(nHist); cy.push(CFG.cons_eps_fy1); }
-    if (CFG.cons_eps_fy2) { cx.push(nHist + 1); cy.push(CFG.cons_eps_fy2); }
-    if (cx.length) {
-      extraTraces.push({
-        x: cx, y: cy, type: 'scatter', mode: 'markers+text',
-        text: cy.map(v => '컨센 ' + fmtFn(v)), textposition: 'bottom center',
-        textfont: { size: 9.5, color: '#9ca3af' }, cliponaxis: false,
-        marker: { size: 8, symbol: 'diamond', color: '#9ca3af', line: { color: '#191919', width: 1 } },
-        name: '컨센서스 EPS', hovertemplate: '컨센서스: %{y:,.1f}<extra></extra>'
-      });
-    }
   }
 
-  const allProf = [...yH, ...yE.slice(1), ...(extraTraces[0] ? extraTraces[0].y : [])].filter(v => v !== null && isFinite(v));
+  const allProf = [
+    ...yH,
+    ...yCons.slice(1),
+    ...(isCons ? [] : yCust.slice(1))
+  ].filter(v => v !== null && isFinite(v));
   const pMinV = allProf.length ? Math.min(0, ...allProf) : 0;
   const pMaxV = allProf.length ? Math.max(...allProf) : 10;
   const pSpan = Math.max(Math.abs(pMaxV - pMinV), 1);
@@ -1766,16 +2253,32 @@ function renderCharts() {
       cliponaxis: false, fill: 'tozeroy', fillcolor: 'rgba(242,204,143,0.10)',
       line: { color: colH, width: 2.2 }, marker: { size: 5, color: colH },
       name: '확정'
-    },
-    {
-      x: xEst, y: yE, type: 'scatter', mode: 'lines+markers+text',
-      text: ['', ...yE.slice(1).map(fmtFn)], textposition: 'top center', textfont: { size: 10.5, color: '#93c5fd' },
-      cliponaxis: false, fill: 'tozeroy', fillcolor: 'rgba(96,165,250,0.09)',
-      line: { color: colE, width: 2.2, dash: 'dash' }, marker: { size: 6, color: colE },
-      name: '내 추정'
-    },
-    ...extraTraces
+    }
   ];
+
+  if (yCons.slice(1).some(v => v !== null)) {
+    profTraces.push({
+      x: xEst, y: yCons, type: 'scatter',
+      mode: isCons ? 'lines+markers+text' : 'lines+markers',
+      text: ['', ...yCons.slice(1).map(fmtFn)],
+      textposition: 'top center', textfont: { size: 10.5, color: '#6ee7b7' },
+      cliponaxis: false, connectgaps: false,
+      fill: isCons ? 'tozeroy' : 'none', fillcolor: 'rgba(52,211,153,0.10)',
+      line: { color: '#34d399', width: isCons ? 2.3 : 1.8, dash: isCons ? 'dash' : 'dot' },
+      marker: { size: isCons ? 6 : 5, symbol: 'diamond', color: '#34d399' },
+      name: '컨센서스', hovertemplate: '%{y:,.1f}<extra>컨센서스</extra>'
+    });
+  }
+
+  if (!isCons) {
+    profTraces.push({
+      x: xEst, y: yCust, type: 'scatter', mode: 'lines+markers+text',
+      text: ['', ...yCust.slice(1).map(fmtFn)], textposition: 'top center', textfont: { size: 10.5, color: '#93c5fd' },
+      cliponaxis: false, fill: 'tozeroy', fillcolor: 'rgba(96,165,250,0.09)',
+      line: { color: '#60a5fa', width: 2.3, dash: 'dash' }, marker: { size: 6, color: '#60a5fa' },
+      name: '커스텀', hovertemplate: '%{y:,.1f}<extra>커스텀</extra>'
+    });
+  }
 
   Plotly.react('plot-prof', profTraces, {
     paper_bgcolor: 'rgba(0,0,0,0)', plot_bgcolor: 'rgba(0,0,0,0)',
@@ -1806,20 +2309,20 @@ function copyToNotion() {
   const bpsOut = CFG.currency === "KRW" ? Math.round(c.estBps[bIdx]) : Number(c.estBps[bIdx].toFixed(2));
 
   const lines = [
-    `### 📌 ${CFG.company} (${CFG.ticker}) 자체 이익 추정 스냅샷`,
-    `- **상단 DB 속성 입력값:** \`Val_Method\` = **${STATE.valMode}** | \`My_EPS_FY1\` = **${epsOut}** | \`My_BPS_FY1\` = **${bpsOut}** | \`Target_Multiple\` = **${STATE.mult}** → 목표주가 **${fmtPrice(c.tp)}** (현재가 대비 **${fmtPct(c.upside, true)}**)`,
-    `- **주요 가정:** 유효세율 ${STATE.taxPct}% · 내부거래조정 ${STATE.elimPct}% · 주식수 ${STATE.sharesM}백만주`,
+    `### 📌 ${CFG.company} (${CFG.ticker}) 컨센서스 vs 커스텀 이익 추정`,
+    `- **컨센서스 (${CONS.source}):** 목표주가 **${fmtPrice(CONS.tp)}** | ${y1} EPS **${fmtPrice(CONS.eps[0])}** | ${y2} EPS **${fmtPrice(CONS.eps[1])}**`,
+    `- **커스텀 (내 추정 → 상단 DB 속성 입력값):** \`Val_Method\` = **${STATE.valMode}** | \`My_EPS_FY1\` = **${epsOut}** | \`My_BPS_FY1\` = **${bpsOut}** | \`Target_Multiple\` = **${STATE.mult}** → 목표주가 **${fmtPrice(c.tp)}** (현재가 대비 **${fmtPct(c.upside, true)}**, 컨센 괴리 **${fmtPct(c.epsGap, true)}**)`,
     ``,
-    `| 구분 (${CFG.unit}) | ${CFG.base_yr}A | ${y1} | ${y2} | ${y3} |`,
-    `| :--- | :---: | :---: | :---: | :---: |`,
-    `| **전사 매출** | ${fmtMoney(CFG.hist_rev[CFG.hist_rev.length - 1])} | ${fmtMoney(c.estRev[0])} | ${fmtMoney(c.estRev[1])} | ${fmtMoney(c.estRev[2])} |`,
-    `| **전사 영업이익** | ${fmtMoney(CFG.hist_op[CFG.hist_op.length - 1])} | ${fmtMoney(c.estOp[0])} | ${fmtMoney(c.estOp[1])} | ${fmtMoney(c.estOp[2])} |`,
-    `| **전사 OPM (%)** | ${fmtPct(CFG.hist_opm[CFG.hist_opm.length - 1])} | ${fmtPct(c.estOpm[0])} | ${fmtPct(c.estOpm[1])} | ${fmtPct(c.estOpm[2])} |`,
-    `| **추정 EPS** | ${fmtPrice(CFG.hist_eps[CFG.hist_eps.length - 1])} | ${fmtPrice(c.estEps[0])} | ${fmtPrice(c.estEps[1])} | ${fmtPrice(c.estEps[2])} |`,
+    `| 구분 (${CFG.unit}) | ${y1} 컨센 | ${y1} 커스텀 | ${y2} 컨센 | ${y2} 커스텀 | ${y3} 커스텀 |`,
+    `| :--- | :---: | :---: | :---: | :---: | :---: |`,
+    `| **전사 매출** | ${fmtMoney(CONS.rev[0])} | ${fmtMoney(c.estRev[0])} | ${fmtMoney(CONS.rev[1])} | ${fmtMoney(c.estRev[1])} | ${fmtMoney(c.estRev[2])} |`,
+    `| **전사 영업이익** | ${fmtMoney(CONS.op[0])} | ${fmtMoney(c.estOp[0])} | ${fmtMoney(CONS.op[1])} | ${fmtMoney(c.estOp[1])} | ${fmtMoney(c.estOp[2])} |`,
+    `| **전사 OPM (%)** | ${fmtPct(CONS.opm[0])} | ${fmtPct(c.estOpm[0])} | ${fmtPct(CONS.opm[1])} | ${fmtPct(c.estOpm[1])} | ${fmtPct(c.estOpm[2])} |`,
+    `| **EPS** | ${fmtPrice(CONS.eps[0])} | ${fmtPrice(c.estEps[0])} | ${fmtPrice(CONS.eps[1])} | ${fmtPrice(c.estEps[1])} | ${fmtPrice(c.estEps[2])} |`,
   ];
   c.segProj.forEach((sp, si) => {
     const s = STATE.segs[si];
-    lines.push(`| ▸ ${sp.name} 매출 (OPM) | ${fmtMoney(sp.base_rev)} | ${fmtMoney(sp.revs[0])} (${s.opm[0]}%) | ${fmtMoney(sp.revs[1])} (${s.opm[1]}%) | ${fmtMoney(sp.revs[2])} (${s.opm[2]}%) |`);
+    lines.push(`| ▸ ${sp.name} (커스텀) | - | ${fmtMoney(sp.revs[0])} (${s.opm[0]}%) | - | ${fmtMoney(sp.revs[1])} (${s.opm[1]}%) | ${fmtMoney(sp.revs[2])} (${s.opm[2]}%) |`);
   });
 
   const md = lines.join("\\n");
@@ -1846,8 +2349,8 @@ function fallbackCopy(text, cb) {
 }
 
 syncControlsFromState();
-renderTableSkeleton();
-recalcAndRender();
+renderStaticHeadersAndTables();
+setMode(STATE.activeMode);
 window.addEventListener('resize', () => {
   Plotly.Plots.resize('plot-rev');
   Plotly.Plots.resize('plot-prof');
@@ -2065,6 +2568,7 @@ def build_company_artifacts(
     company_props: dict,
     data: dict,
     anchor: list[dict],
+    naver_cons: dict | None,
     source_label: str,
     val_status: str,
     pages_base: str,
@@ -2154,18 +2658,20 @@ def build_company_artifacts(
             for t in (sub.get("bullets") or [])[:3]:
                 blocks.append(b_bullet(t))
 
-    # 향후 이익 추정 인터랙티브 시뮬레이터 임베드 생성
-    fc_payload = build_forecast_payload(name, market, ticker, currency, company_props, data, anchor)
+    # 컨센서스(네이버) vs 커스텀(직접 산출) 듀얼 모드 시뮬레이터
+    fc_payload = build_forecast_payload(
+        name, market, ticker, currency, company_props, data, anchor, naver_cons=naver_cons
+    )
     fc_fname = f"{prefix}_forecast.html"
     render_forecast_html(fc_payload, SEG_DIR / fc_fname, ts_ver)
     fc_url = f"{pages_base}/segments/{fc_fname}?v={ts_ver}"
     probe_urls.append(fc_url)
 
     blocks.append(b_divider())
-    blocks.append(b_heading(2, "• 향후 이익 추정 & 밸류에이션 시뮬레이터"))
+    blocks.append(b_heading(2, "• 향후 이익 추정 (컨센서스 vs 커스텀)"))
     blocks.append(
         b_para(
-            "💡 아래 사업부별 성장률·OPM·멀티플을 직접 수정해 목표주가와 컨센서스 괴리를 점검하세요. 확정 시나리오는 [📋 노션 표 복사]로 이 구역 아래([AUTO_SEG_END] 밖)에 붙여넣으면 자동 갱신 시에도 영구 보존됩니다.",
+            "💡 [📊 컨센서스]에서 네이버 증권 컨센서스(3개년)를 확인하고, [✏️ 커스텀]에서 사업부별 성장률·OPM·배수를 직접 입력해 시각차를 비교하세요. 확정 시나리오는 [📋 노션 표 복사]로 [AUTO_SEG_END] 아래에 붙여넣어 보존합니다.",
             color="gray",
             italic=True,
         )
@@ -2193,7 +2699,7 @@ def build_company_artifacts(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Auto-build segment charts & interactive forecast simulator in Notion.")
+    parser = argparse.ArgumentParser(description="Auto-build segment charts & Consensus/Custom forecast board in Notion.")
     parser.add_argument("--ticker", default="", help="특정 티커만 실행 (예: 005930 또는 NVDA)")
     parser.add_argument("--stage", default="Research", help="티커 미지정 시 대상 Stage (기본: Research)")
     parser.add_argument("--start-year", type=int, default=2020, help="시계열 시작 연도 (기본: 2020)")
@@ -2244,7 +2750,7 @@ def main() -> None:
             if stg == args.stage:
                 targets.append(p)
 
-    print(f"[INFO] Segment + Forecast sync targets={len(targets)} | StartYear={args.start_year} | Models={gemini_models[:4]}")
+    print(f"[INFO] Segment + Consensus/Custom sync targets={len(targets)} | StartYear={args.start_year} | Models={gemini_models[:4]}")
     if not targets:
         print(f"[ERROR] No matching company found (ticker='{target_ticker}', stage='{args.stage}')")
         sys.exit(1)
@@ -2269,8 +2775,10 @@ def main() -> None:
             print(f"[RUN] {name} ({market}:{ticker}) | Filing_ID={filing_id}")
             if market == "KR":
                 filing_text, source_label = collect_kr_filing_context(filing_id, start_year=args.start_year)
+                naver_cons = fetch_naver_consensus(ticker)
             else:
                 filing_text, source_label = collect_us_filing_context(filing_id, start_year=args.start_year)
+                naver_cons = None
 
             anchor = fetch_company_financials_history(fin_db_id, pid, currency, start_year=args.start_year)
             raw_json = extract_segments_with_gemini(
@@ -2278,7 +2786,7 @@ def main() -> None:
             )
             norm_data, val_status = normalize_and_validate(raw_json, anchor, start_year=args.start_year)
             art = build_company_artifacts(
-                name, market, ticker, currency, pr, norm_data, anchor, source_label, val_status, pages_base
+                name, market, ticker, currency, pr, norm_data, anchor, naver_cons, source_label, val_status, pages_base
             )
             art.update({"page_id": pid, "name": name, "ticker": ticker})
 
