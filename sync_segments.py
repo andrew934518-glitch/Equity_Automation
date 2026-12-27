@@ -532,7 +532,6 @@ def slice_driver_windows(
     window: int = 11000,
     max_total: int = 68000,
 ) -> str:
-    """매출·영업이익 동인 분석용 심층 발췌 (목차 구간 자동 스킵 + 산문/표 모두 보존)."""
     chunks: list[str] = []
     seen_ranges: list[tuple[int, int]] = []
     lower_txt = full_text.lower()
@@ -593,7 +592,6 @@ def parse_dart_fiscal_year(report_nm: str, rcept_dt: str) -> int:
 
 
 def collect_kr_filing_context(corp_code: str, start_year: int = 2020) -> tuple[str, str, str]:
-    """반환: (num_context, driver_context, source_label)"""
     bgn_de = f"{start_year}0101"
     url = "https://opendart.fss.or.kr/api/list.json"
     selected: list[tuple[dict, bool]] = []
@@ -708,7 +706,6 @@ def collect_kr_filing_context(corp_code: str, start_year: int = 2020) -> tuple[s
 
 
 def collect_us_filing_context(cik: str, start_year: int = 2020) -> tuple[str, str, str]:
-    """반환: (num_context, driver_context, source_label)"""
     cik10 = cik.zfill(10)
     cik_int = str(int(cik10))
     url = f"https://data.sec.gov/submissions/CIK{cik10}.json"
@@ -841,7 +838,7 @@ def fetch_company_financials_history(
 
 
 # ---------------------------------------------------------------------------
-# 2-1. Step 1: Gemini 수치·계층 추출 + 단위 보정 + 중복 제거
+# 2-1. Step 1: Gemini 수치·계층 추출
 # ---------------------------------------------------------------------------
 def extract_segments_with_gemini(
     company: str,
@@ -916,7 +913,7 @@ def extract_segments_with_gemini(
 
 
 # ---------------------------------------------------------------------------
-# 2-2. Step 2: 사업부문별 매출·영업이익 핵심 동인(Driver) 심층 추출
+# 2-2. Step 2: 사업부문별 매출·영업이익 핵심 동인 + 계산식(Q·P·C·F) 라벨 추출
 # ---------------------------------------------------------------------------
 def extract_segment_drivers_with_gemini(
     company: str,
@@ -944,7 +941,7 @@ def extract_segment_drivers_with_gemini(
     bm_hint = bm_type or "미지정 (공시 내용 기반 자동 판별)"
 
     prompt = f"""너는 탑티어 기관 바이사이드 주식 애널리스트다.
-아래 공시 심층 발췌문(최신 사업보고서/10-K 및 최신 분기보고서/10-Q)을 분석하여, '{company}'의 **각 사업부문별로 매출(Top-line)과 영업이익·마진(OP/OPM)에 실제로 영향을 주는 핵심 동인(Drivers)**을 정밀 정리하라.
+아래 공시 심층 발췌문(최신 사업보고서/10-K 및 최신 분기보고서/10-Q)을 분석하여, '{company}'의 **각 사업부문별로 매출(Top-line)과 영업이익·마진(OP/OPM)에 실제로 영향을 주는 핵심 동인(Drivers)**과 **시뮬레이터 계산식(Q·P·C·F)용 맞춤 변수명**을 정밀 추출하라.
 
 [기업 및 사업부 현황]
 - 기업명: {company} ({market}) | BM_Type: {bm_hint} | 실적 단위: {unit}
@@ -954,19 +951,22 @@ def extract_segment_drivers_with_gemini(
 [작성 원칙 — 엄격 준수]
 1. **추상적 미사여구 전면 금지:** "높은 진입장벽", "기술 경쟁력 강화", "안정적 수익 창출", "글로벌 선도", "시장 수요 대응" 같은 빈 문장을 절대 쓰지 마라.
 2. **숫자·고유명사·인과관계 강제:** 공시 원문에 등장하는 구체적 수치(판가 변동률, 점유율 %, 가동률 %, 생산능력, 원재료 가격 변동, CAPEX 투자액·기집행액·완공/가동 시점, 구매약정 총액, 고객 집중도 %, 수주잔고/RPO, 환율 민감도 등)와 구체적 명칭(제품·세대명, 공장·거점명, 주요 매입처/파운드리/고객사)을 근거로 **"무엇이 변하면 매출/OPM이 어떻게 움직이는지"** 인과관계로 써라.
-3. **사업부 성격에 맞는 맞춤형 동인 추출:**
-   - 제조·반도체·장치 부문: 판가(ASP)·출하(Q)·제품믹스, 생산거점(공장명)·생산능력·평균가동률(%), 원재료·매입처·가격변동, 진행 중인 CAPEX(총액·집행·가동시점), 고정비·감가상각 레버리지.
-   - 완제품·세트 부문: 플래그십/프리미엄 믹스·ASP, 주요 부품(AP·메모리·패널 등) 원가 변동 및 매입처, 유통채널·판매전략, 마케팅/판관비 부담.
-   - 팹리스·SW·플랫폼·수주 부문: 제품 세대교체·단가(P), 외주/파운드리 구매약정(Purchase Commitments)·공급 병목, 고객 집중도(10%+ 고객), 수주잔고/RPO·매출인식 속도, GPM 변동 원인(MD&A), R&D 고정비 레버리지.
-4. **환각 절대 금지:** 공시 원문에 없는 숫자·공장명·고객사·일정은 절대 지어내지 마라. 공시에 특정 항목이 없으면 언급하지 말고, 공시에 실제로 존재하는 동인에 집중하라.
-5. 각 사업부문마다 아래 필드를 빠짐없이 채워라:
-   - `rev_headline`: 해당 사업부 **매출을 가장 크게 좌우하는 핵심 동인 1줄 요약** (구체적 팩트/수치 포함)
-   - `op_headline`: 해당 사업부 **영업이익·OPM을 가장 크게 좌우하는 핵심 동인 1줄 요약** (원가·고정비·레버리지·믹스 포함)
-   - `watch_kpi`: 애널리스트가 향후 분기·연간 이익 추정 시 **반드시 추적해야 할 핵심 선행지표/일정 1줄**
-   - `revenue_drivers`: 매출 변동 요인 상세 불릿 **2~4개** (P×Q, 가격변동추이, 제품믹스, 점유율, 수요처, 수주잔고/RPO, Capa·증설 등)
-   - `margin_drivers`: 영업이익·마진 변동 요인 상세 불릿 **2~4개** (원재료·매입처·단가변동, 가동률·고정비 레버리지, 외주/구매약정, R&D·판관비, MD&A에 기재된 최근 이익 증감 원인, 환율·재고 등)
-   - `capex_supply_risks`: 진행 중인 설비투자(CAPEX 금액·완공/가동일), 생산거점/공급망 병목, 고객/매입처 집중도 등 **1~3개** (공시에 근거가 전혀 없으면 빈 배열 `[]`)
-   - `sub_segments`: 해당 사업부에 하위 세부 항목(`sub_segments`)이 있다면, 각 하위 항목별 핵심 매출·마진 동인 불릿 2개씩 (없으면 `[]`)
+3. **환각 절대 금지:** 공시 원문에 없는 숫자·공장명·고객사·일정은 절대 지어내지 마라.
+4. 각 사업부문마다 아래 필드를 빠짐없이 채워라:
+   - `rev_headline`: 해당 사업부 **매출 핵심 동인 1줄 요약** (구체적 팩트/수치 포함)
+   - `op_headline`: 해당 사업부 **영업이익·OPM 핵심 동인 1줄 요약** (원가·고정비·레버리지·믹스 포함)
+   - `watch_kpi`: 향후 이익 추정 시 **반드시 추적할 핵심 선행지표/일정 1줄**
+   - `revenue_drivers`: 매출 변동 요인 상세 불릿 **2~4개**
+   - `margin_drivers`: 영업이익·마진 변동 요인 상세 불릿 **2~4개**
+   - `capex_supply_risks`: 설비투자(CAPEX)·생산거점/공급망·고객/매입처 집중도 **1~3개** (없으면 `[]`)
+   - `formula_spec`: 시뮬레이터 드라이버 계산식(`매출 = 전기*(1+Q%)*(1+P%)`, `OP = 매출 - 변동비*(1+Q%)*(1+C%) - 고정비*(1+F%)`)용 사업부 맞춤 메타데이터:
+     * `q_label`: 물량/가동률 변수 짧은 이름 6~11자 (예: `메모리 출하·가동률`, `스마트폰·TV 출하`, `OLED 패널 출하`, `GPU·네트워크 출하`)
+     * `p_label`: 판가/믹스 변수 짧은 이름 6~11자 (예: `DRAM·HBM ASP`, `플래그십 ASP`, `OLED 패널 ASP`, `칩·랙 ASP·믹스`)
+     * `c_label`: 변동원가 변수 짧은 이름 6~11자 (예: `웨이퍼·케미컬가`, `AP·메모리 부품가`, `FPCA·글래스 원가`, `파운드리·HBM 원가`)
+     * `f_label`: 고정비/CAPEX 변수 짧은 이름 6~11자 (예: `팹 감가·R&D`, `마케팅·판관비`, `라인 감가·고정비`, `R&D·인건비`)
+     * `fixed_cost_ratio`: 총비용 중 고정비 비중 추정 정수 (`15`~`80` — 예: 메모리/디스플레이 장치산업 `65~75`, 세트/완제품/전장 `20~35`, 팹리스/SW `45~60`)
+     * `hint`: 공시 팩트 숫자 요약 1줄 30~55자 (예: `가동률 100% · ASP +270% · CAPEX 52.8조`)
+   - `sub_segments`: 하위 세부 항목별 핵심 동인 불릿 2개씩 (없으면 `[]`)
 
 [반드시 출력할 JSON 스키마]
 {{
@@ -976,17 +976,17 @@ def extract_segment_drivers_with_gemini(
       "rev_headline": "구체적 팩트 기반 매출 핵심 동인 1줄",
       "op_headline": "구체적 팩트 기반 영업이익·마진 핵심 동인 1줄",
       "watch_kpi": "핵심 선행 체크포인트 1줄",
-      "revenue_drivers": [
-        "매출 요인 1 (수치/제품/가격/점유율/수주 등)",
-        "매출 요인 2"
-      ],
-      "margin_drivers": [
-        "마진/원가 요인 1 (원재료/매입처/가동률/고정비/MD&A 증감원인 등)",
-        "마진/원가 요인 2"
-      ],
-      "capex_supply_risks": [
-        "생산거점·CAPEX(투자액/기간/완공)·구매약정·고객집중도 등 팩트 1"
-      ],
+      "revenue_drivers": ["매출 요인 1", "매출 요인 2"],
+      "margin_drivers": ["마진/원가 요인 1", "마진/원가 요인 2"],
+      "capex_supply_risks": ["생산거점·CAPEX·공급망·집중도 팩트 1"],
+      "formula_spec": {{
+        "q_label": "메모리 출하·가동률",
+        "p_label": "DRAM·HBM ASP",
+        "c_label": "웨이퍼·케미컬가",
+        "f_label": "팹 감가·R&D",
+        "fixed_cost_ratio": 70,
+        "hint": "공시 기반 핵심 수치 1줄 요약"
+      }},
       "sub_segments": [
         {{
           "name": "세부 항목명",
@@ -1022,6 +1022,13 @@ def merge_driver_insights(norm_data: dict, drv_json: dict) -> None:
         if not matched:
             continue
 
+        raw_fs = matched.get("formula_spec") or {}
+        try:
+            fix_ratio = int(round(float(raw_fs.get("fixed_cost_ratio", 40))))
+        except (TypeError, ValueError):
+            fix_ratio = 40
+        fix_ratio = max(10, min(85, fix_ratio))
+
         seg["drivers"] = {
             "rev_headline": str(matched.get("rev_headline") or "").strip(),
             "op_headline": str(matched.get("op_headline") or "").strip(),
@@ -1029,6 +1036,14 @@ def merge_driver_insights(norm_data: dict, drv_json: dict) -> None:
             "revenue_drivers": [str(x).strip() for x in (matched.get("revenue_drivers") or []) if str(x).strip()][:5],
             "margin_drivers": [str(x).strip() for x in (matched.get("margin_drivers") or []) if str(x).strip()][:5],
             "capex_supply_risks": [str(x).strip() for x in (matched.get("capex_supply_risks") or []) if str(x).strip()][:4],
+            "formula_spec": {
+                "q_label": str(raw_fs.get("q_label") or "출하·가동률(Q)").strip()[:18],
+                "p_label": str(raw_fs.get("p_label") or "판가·믹스(P)").strip()[:18],
+                "c_label": str(raw_fs.get("c_label") or "원재료·부품가(C)").strip()[:18],
+                "f_label": str(raw_fs.get("f_label") or "감가·고정비(F)").strip()[:18],
+                "fixed_cost_ratio": fix_ratio,
+                "hint": str(raw_fs.get("hint") or matched.get("watch_kpi") or "").strip()[:120],
+            },
         }
 
         drv_subs = matched.get("sub_segments") or []
@@ -1468,8 +1483,21 @@ const X_IDX = PERIODS.map((_, i) => i);
 
 
 # ---------------------------------------------------------------------------
-# 3-2. 컨센서스(네이버 수집) vs 커스텀(직접 산출) 듀얼 모드 시뮬레이터 HTML
+# 3-2. 컨센서스(네이버) vs 커스텀(드라이버 계산식 Q·P·C·F + 간편 입력) 시뮬레이터
 # ---------------------------------------------------------------------------
+def split_growth_to_qp(g_pct: float) -> tuple[float, float]:
+    if abs(g_pct) < 0.2:
+        return 0.0, 0.0
+    if g_pct > 30.0:
+        q = round(min(40.0, g_pct * 0.25), 1)
+    elif g_pct < -15.0:
+        q = round(max(-25.0, g_pct * 0.5), 1)
+    else:
+        q = round(g_pct * 0.55, 1)
+    p = round((((1.0 + g_pct / 100.0) / max(0.1, 1.0 + q / 100.0)) - 1.0) * 100.0, 1)
+    return q, p
+
+
 def build_forecast_payload(
     name: str,
     market: str,
@@ -1636,20 +1664,36 @@ def build_forecast_payload(
             if (interim_idx is not None and seg.get("opm") and seg["opm"][interim_idx] is not None)
             else None
         )
-        if int_seg_opm is not None and not (base_seg_opm is not None and base_seg_opm > 2.0 and int_seg_opm < -2.0):
-            opm_cur = int_seg_opm
-        elif base_seg_opm is not None:
-            opm_cur = base_seg_opm
-        else:
+        if base_seg_opm is None:
             opm_vals = [v for v in (seg.get("opm") or []) if v is not None]
-            opm_cur = opm_vals[-1] if opm_vals else base_tot_opm
+            base_seg_opm = opm_vals[-1] if opm_vals else base_tot_opm
+        if int_seg_opm is not None and not (base_seg_opm > 2.0 and int_seg_opm < -2.0):
+            opm_cur = int_seg_opm
+        else:
+            opm_cur = base_seg_opm
 
         opm1 = round(float(opm_cur), 1)
+        q1, p1 = split_growth_to_qp(g1)
+        q2, p2 = split_growth_to_qp(g2)
+        q3, p3 = split_growth_to_qp(g3)
+
+        fspec = (seg.get("drivers") or {}).get("formula_spec") or {}
         seg_inputs.append({
             "name": seg["name"],
             "base_rev": round(float(b_rev), 2),
+            "base_opm": round(float(base_seg_opm), 1),
             "g": [g1, g2, g3],
             "opm": [opm1, opm1, opm1],
+            "q": [q1, q2, q3],
+            "p": [p1, p2, p3],
+            "c": [0.0, 0.0, 0.0],
+            "f": [3.0, 3.0, 3.0],
+            "fix_ratio": int(fspec.get("fixed_cost_ratio", 40)),
+            "q_label": str(fspec.get("q_label") or "출하·가동률(Q)"),
+            "p_label": str(fspec.get("p_label") or "판가·믹스(P)"),
+            "c_label": str(fspec.get("c_label") or "원재료·부품가(C)"),
+            "f_label": str(fspec.get("f_label") or "감가·고정비(F)"),
+            "hint": str(fspec.get("hint") or (seg.get("drivers") or {}).get("watch_kpi") or ""),
         })
 
     base_tot_rev = data["total"]["revenue"][base_idx]
@@ -1670,7 +1714,7 @@ def build_forecast_payload(
         default_mult = round(float(fwd_per_cur or per_cur or 12.0), 1)
 
     return {
-        "storage_key": f"eq_fc_v2_{market}_{ticker}_{base_yr}",
+        "storage_key": f"eq_fc_v3_{market}_{ticker}_{base_yr}",
         "company": name,
         "market": market,
         "ticker": ticker,
@@ -1747,6 +1791,17 @@ FORECAST_HTML_TEMPLATE = """<!doctype html>
   .mode-btn.active.cons { background: #064e3b; color: #6ee7b7; }
   .mode-btn.active.cust { background: #1e3a5f; color: #93c5fd; }
 
+  .sub-switch {
+    display: inline-flex; background: #141414; border: 1px solid #374151;
+    border-radius: 6px; padding: 2px; gap: 2px;
+  }
+  .sub-btn {
+    background: transparent; color: #9ca3af; border: none; border-radius: 4px;
+    padding: 3px 10px; font-size: 11px; font-weight: 600; cursor: pointer;
+  }
+  .sub-btn:hover { color: #f3f4f6; }
+  .sub-btn.active { background: #334155; color: #f8fafc; }
+
   .btn {
     background: #262626; color: #d1d5db; border: 1px solid #374151;
     border-radius: 6px; padding: 4px 10px; font-size: 11px; font-weight: 600; cursor: pointer;
@@ -1774,6 +1829,7 @@ FORECAST_HTML_TEMPLATE = """<!doctype html>
   .neg { color: #f87171; font-weight: 600; }
   .mint { color: #6ee7b7; font-weight: 600; }
   .sky { color: #93c5fd; font-weight: 600; }
+  .amber { color: #fbbf24; font-weight: 600; }
 
   .charts {
     display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px;
@@ -1796,19 +1852,33 @@ FORECAST_HTML_TEMPLATE = """<!doctype html>
     border-radius: 5px; padding: 2px 8px; font-size: 10.5px; font-weight: 600; cursor: pointer;
   }
   .tab-btn.active { background: #334155; color: #f8fafc; border-color: #60a5fa; }
-  .plot { width: 100%; height: 205px; }
+  .plot { width: 100%; height: 200px; }
 
   .ctrl-bar {
     background: #1e1e1e; border: 1px solid #2b2b2b; border-radius: 9px;
-    padding: 8px 12px; display: flex; flex-wrap: wrap; align-items: center; gap: 12px;
+    padding: 8px 12px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
   }
+  .ctrl-group { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
   .ctrl-item { display: flex; align-items: center; gap: 5px; font-size: 11px; color: #cbd5e1; }
   .ctrl-item label { color: #9ca3af; font-weight: 600; white-space: nowrap; }
   .ctrl-item input, .ctrl-item select {
     background: #141414; color: #f8fafc; border: 1px solid #374151;
     border-radius: 5px; padding: 3px 6px; font-size: 11px; font-weight: 600;
   }
-  .ctrl-item input { width: 66px; text-align: right; }
+  .ctrl-item input { width: 64px; text-align: right; }
+
+  .formula-bar {
+    background: #171923; border: 1px solid #2d3748; border-radius: 8px;
+    padding: 7px 11px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 8px; font-size: 11px; color: #cbd5e1;
+  }
+  .formula-eq { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.8px; color: #93c5fd; }
+  .yr-tabs { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+  .yr-btn {
+    background: #222633; color: #9ca3af; border: 1px solid #374151;
+    border-radius: 5px; padding: 3px 10px; font-size: 11px; font-weight: 700; cursor: pointer;
+  }
+  .yr-btn.active { background: #2563eb; color: #fff; border-color: #60a5fa; }
 
   .tbl-wrap {
     background: #1e1e1e; border: 1px solid #2b2b2b; border-radius: 9px;
@@ -1820,20 +1890,28 @@ FORECAST_HTML_TEMPLATE = """<!doctype html>
   }
   table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
   th {
-    color: #9ca3af; font-weight: 600; text-align: right; padding: 5px 8px;
+    color: #9ca3af; font-weight: 600; text-align: right; padding: 5px 7px;
     border-bottom: 1px solid #2f2f2f; white-space: nowrap; font-size: 10.5px;
   }
   th:first-child, td:first-child { text-align: left; }
-  td { padding: 5px 8px; border-bottom: 1px solid #252525; text-align: right; white-space: nowrap; }
+  td { padding: 6px 7px; border-bottom: 1px solid #252525; text-align: right; vertical-align: middle; white-space: nowrap; }
   tr.tot-row td {
     border-top: 1.5px solid #3f3f46; border-bottom: none;
     font-weight: 700; color: #f8fafc; padding-top: 7px; background: #222226;
   }
-  .seg-name { font-weight: 600; color: #f3f4f6; }
-  .num-in {
-    width: 56px; background: #141414; color: #93c5fd; border: 1px solid #374151;
-    border-radius: 4px; padding: 2px 4px; font-size: 11px; text-align: right; font-weight: 600;
+  .seg-name { font-weight: 700; color: #f3f4f6; }
+  .seg-hint {
+    display: block; font-size: 10px; font-weight: 400; color: #9ca3af;
+    white-space: normal; max-width: 240px; line-height: 1.3; margin-top: 2px;
   }
+  .drv-cell { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; }
+  .drv-lbl { font-size: 9.5px; color: #9ca3af; max-width: 96px; overflow: hidden; text-overflow: ellipsis; }
+  .num-in {
+    width: 60px; background: #141414; color: #93c5fd; border: 1px solid #374151;
+    border-radius: 4px; padding: 2px 5px; font-size: 11px; text-align: right; font-weight: 600;
+  }
+  .num-in.cost { color: #fbbf24; }
+  .num-in.fix { color: #c4b5fd; width: 48px; }
   .num-in:focus { outline: none; border-color: #60a5fa; color: #fff; }
   .muted { color: #9ca3af; }
 </style>
@@ -1907,7 +1985,7 @@ FORECAST_HTML_TEMPLATE = """<!doctype html>
   <div class="tbl-wrap" id="panel-consensus">
     <div class="tbl-note">
       <span id="cons-src-badge">출처: 네이버 증권 컨센서스</span>
-      <span>직접 추정하려면 우측 상단 <b class="sky">[✏️ 커스텀]</b> 탭으로 전환하세요.</span>
+      <span>동인 변수 계산식으로 직접 추정하려면 우측 상단 <b class="sky">[✏️ 커스텀]</b> 탭을 선택하세요.</span>
     </div>
     <table>
       <thead><tr id="cons-tbl-head"></tr></thead>
@@ -1916,39 +1994,65 @@ FORECAST_HTML_TEMPLATE = """<!doctype html>
   </div>
 
   <div class="ctrl-bar hidden" id="panel-custom-ctrl">
-    <div class="ctrl-item">
-      <label>평가방식</label>
-      <select id="in-valmode" onchange="onGlobalChange()">
-        <option value="Fwd PER">Fwd PER</option>
-        <option value="Fwd PBR">Fwd PBR</option>
-      </select>
+    <div class="sub-switch">
+      <button class="sub-btn active" id="cm-driver" onclick="setCustomMethod('driver')">🧮 드라이버 계산식 (Q·P·C·F)</button>
+      <button class="sub-btn" id="cm-simple" onclick="setCustomMethod('simple')">⚡ 간편 입력 (성장% · OPM%)</button>
     </div>
-    <div class="ctrl-item">
-      <label>기준연도</label>
-      <select id="in-basis" onchange="onGlobalChange()">
-        <option value="0" id="opt-fy1">FY1</option>
-        <option value="1" id="opt-fy2">FY2</option>
-      </select>
-    </div>
-    <div class="ctrl-item">
-      <label>적용배수(x)</label>
-      <input type="number" id="in-mult" step="0.5" oninput="onGlobalChange()">
-    </div>
-    <div class="ctrl-item">
-      <label>유효세율(%)</label>
-      <input type="number" id="in-tax" step="1" oninput="onGlobalChange()">
-    </div>
-    <div class="ctrl-item">
-      <label>내부거래조정(%)</label>
-      <input type="number" id="in-elim" step="0.5" oninput="onGlobalChange()">
-    </div>
-    <div class="ctrl-item">
-      <label>주식수(백만주)</label>
-      <input type="number" id="in-shares" step="1" oninput="onGlobalChange()">
+    <div class="ctrl-group">
+      <div class="ctrl-item">
+        <label>평가방식</label>
+        <select id="in-valmode" onchange="onGlobalChange()">
+          <option value="Fwd PER">Fwd PER</option>
+          <option value="Fwd PBR">Fwd PBR</option>
+        </select>
+      </div>
+      <div class="ctrl-item">
+        <label>기준연도</label>
+        <select id="in-basis" onchange="onGlobalChange()">
+          <option value="0" id="opt-fy1">FY1</option>
+          <option value="1" id="opt-fy2">FY2</option>
+        </select>
+      </div>
+      <div class="ctrl-item">
+        <label>적용배수(x)</label>
+        <input type="number" id="in-mult" step="0.5" oninput="onGlobalChange()">
+      </div>
+      <div class="ctrl-item">
+        <label>유효세율(%)</label>
+        <input type="number" id="in-tax" step="1" oninput="onGlobalChange()">
+      </div>
+      <div class="ctrl-item">
+        <label>내부거래(%)</label>
+        <input type="number" id="in-elim" step="0.5" oninput="onGlobalChange()">
+      </div>
+      <div class="ctrl-item">
+        <label>주식수(백만주)</label>
+        <input type="number" id="in-shares" step="1" oninput="onGlobalChange()">
+      </div>
     </div>
   </div>
 
-  <div class="tbl-wrap hidden" id="panel-custom-tbl">
+  <div class="formula-bar hidden" id="panel-driver-bar">
+    <div class="yr-tabs">
+      <span class="muted" style="font-weight:600">편집 연도:</span>
+      <button class="yr-btn active" id="dyr-0" onclick="setDriverYear(0)">FY1</button>
+      <button class="yr-btn" id="dyr-1" onclick="setDriverYear(1)">FY2</button>
+      <button class="yr-btn" id="dyr-2" onclick="setDriverYear(2)">FY3</button>
+      <button class="btn" id="btn-copy-prev-yr" onclick="copyPrevYearDrivers()" style="padding:2px 8px;font-size:10.5px;">↳ 직전 연도 동인 복사</button>
+    </div>
+    <div class="formula-eq">
+      매출 = 전기×(1+Q%)×(1+P%) &nbsp;|&nbsp; OP = 매출 − 변동비×(1+Q%)(1+C%) − 고정비×(1+F%)
+    </div>
+  </div>
+
+  <div class="tbl-wrap hidden" id="panel-driver-tbl">
+    <table>
+      <thead><tr id="drv-tbl-head"></tr></thead>
+      <tbody id="drv-tbl-body"></tbody>
+    </table>
+  </div>
+
+  <div class="tbl-wrap hidden" id="panel-simple-tbl">
     <table>
       <thead><tr id="cust-tbl-head"></tr></thead>
       <tbody id="cust-tbl-body"></tbody>
@@ -1962,9 +2066,19 @@ const CONS = CFG.consensus;
 let rightTab = 0;
 let lastCalc = null;
 
+function esc(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
 function cloneDefaultState() {
   return {
     activeMode: 'consensus',
+    customMethod: 'driver',
+    driverYearIdx: 0,
     valMode: CFG.default_val_mode,
     basisIdx: 0,
     mult: CFG.default_mult,
@@ -1974,8 +2088,19 @@ function cloneDefaultState() {
     segs: CFG.segments.map(s => ({
       name: s.name,
       base_rev: s.base_rev,
+      base_opm: s.base_opm,
       g: [...s.g],
-      opm: [...s.opm]
+      opm: [...s.opm],
+      q: [...s.q],
+      p: [...s.p],
+      c: [...s.c],
+      f: [...s.f],
+      fix_ratio: s.fix_ratio,
+      q_label: s.q_label,
+      p_label: s.p_label,
+      c_label: s.c_label,
+      f_label: s.f_label,
+      hint: s.hint
     }))
   };
 }
@@ -1987,6 +2112,7 @@ try {
     const parsed = JSON.parse(saved);
     if (parsed && Array.isArray(parsed.segs) && parsed.segs.length === CFG.segments.length) {
       STATE = { ...cloneDefaultState(), ...parsed };
+      STATE.segs = STATE.segs.map((s, i) => ({ ...cloneDefaultState().segs[i], ...s }));
     }
   }
 } catch (e) {}
@@ -2028,18 +2154,65 @@ function syncControlsFromState() {
   document.getElementById("in-shares").value = STATE.sharesM;
 }
 
-function setMode(mode) {
-  STATE.activeMode = mode;
-  saveState();
-  const isCons = mode === 'consensus';
+function syncPanelsVisibility() {
+  const isCons = STATE.activeMode === 'consensus';
+  const isDriver = STATE.customMethod === 'driver';
   document.getElementById("mode-cons").classList.toggle("active", isCons);
   document.getElementById("mode-cust").classList.toggle("active", !isCons);
   document.getElementById("panel-consensus").classList.toggle("hidden", !isCons);
   document.getElementById("panel-custom-ctrl").classList.toggle("hidden", isCons);
-  document.getElementById("panel-custom-tbl").classList.toggle("hidden", isCons);
   document.getElementById("btn-fit-cons").classList.toggle("hidden", isCons);
   document.getElementById("btn-reset").classList.toggle("hidden", isCons);
   document.getElementById("leg-cust-rev").classList.toggle("hidden", isCons);
+
+  document.getElementById("cm-driver").classList.toggle("active", isDriver);
+  document.getElementById("cm-simple").classList.toggle("active", !isDriver);
+  document.getElementById("panel-driver-bar").classList.toggle("hidden", isCons || !isDriver);
+  document.getElementById("panel-driver-tbl").classList.toggle("hidden", isCons || !isDriver);
+  document.getElementById("panel-simple-tbl").classList.toggle("hidden", isCons || isDriver);
+
+  [0, 1, 2].forEach(i => document.getElementById("dyr-" + i).classList.toggle("active", i === STATE.driverYearIdx));
+  document.getElementById("btn-copy-prev-yr").classList.toggle("hidden", STATE.driverYearIdx === 0);
+}
+
+function setMode(mode) {
+  STATE.activeMode = mode;
+  saveState();
+  syncPanelsVisibility();
+  updateUI();
+}
+
+function setCustomMethod(method) {
+  STATE.customMethod = method;
+  saveState();
+  syncPanelsVisibility();
+  if (method === 'driver') {
+    renderDriverTable();
+  } else {
+    renderSimpleTableRows();
+  }
+  updateUI();
+}
+
+function setDriverYear(yIdx) {
+  STATE.driverYearIdx = yIdx;
+  saveState();
+  syncPanelsVisibility();
+  renderDriverTable();
+  updateUI();
+}
+
+function copyPrevYearDrivers() {
+  const y = STATE.driverYearIdx;
+  if (y <= 0) return;
+  STATE.segs.forEach(s => {
+    s.q[y] = s.q[y - 1];
+    s.p[y] = s.p[y - 1];
+    s.c[y] = s.c[y - 1];
+    s.f[y] = s.f[y - 1];
+  });
+  saveState();
+  renderDriverTable();
   updateUI();
 }
 
@@ -2050,7 +2223,10 @@ function renderStaticHeadersAndTables() {
   document.getElementById("rev-chart-title").textContent = `전사 매출 추이 & 추정 (${CFG.unit})`;
   document.getElementById("opt-fy1").textContent = `FY1 (${y1})`;
   document.getElementById("opt-fy2").textContent = `FY2 (${y2})`;
-  document.getElementById("cons-src-badge").innerHTML = `출처: <b class="mint">${CONS.source}</b>` + (CONS.recomm_mean ? ` · 투자의견 ${CONS.recomm_mean.toFixed(2)}/5.0` : "");
+  document.getElementById("dyr-0").textContent = y1;
+  document.getElementById("dyr-1").textContent = y2;
+  document.getElementById("dyr-2").textContent = y3;
+  document.getElementById("cons-src-badge").innerHTML = `출처: <b class="mint">${esc(CONS.source)}</b>` + (CONS.recomm_mean ? ` · 투자의견 ${CONS.recomm_mean.toFixed(2)}/5.0` : "");
 
   const baseRev = CFG.hist_rev[CFG.hist_rev.length - 1];
   const baseOp = CFG.hist_op[CFG.hist_op.length - 1];
@@ -2099,20 +2275,87 @@ function renderStaticHeadersAndTables() {
     <th>${y1} 매출</th><th>${y1} OP</th>
     <th>${y2} 매출</th><th>${y2} OP</th>
   `;
-  renderCustomTableRows();
+  renderDriverTable();
+  renderSimpleTableRows();
 }
 
-function renderCustomTableRows() {
+function renderDriverTable() {
+  const y = STATE.driverYearIdx;
+  const yrLbl = CFG.est_years[y];
+  const prevLbl = y === 0 ? `${CFG.base_yr}A` : CFG.est_years[y - 1];
+
+  document.getElementById("drv-tbl-head").innerHTML = `
+    <th>사업부문 (공시 팩트 힌트)</th>
+    <th>${prevLbl} 매출</th>
+    <th class="sky">물량·가동률 Q%</th>
+    <th class="sky">판가·믹스 P%</th>
+    <th class="amber">원재료·부품가 C%</th>
+    <th class="amber">고정비·CAPEX F%</th>
+    <th>고정비%</th>
+    <th>${yrLbl} 매출 (YoY)</th>
+    <th>${yrLbl} OP (OPM)</th>
+  `;
+
   const rowsHtml = STATE.segs.map((s, si) => `
     <tr>
-      <td class="seg-name">${s.name}</td>
+      <td>
+        <span class="seg-name">${esc(s.name)}</span>
+        ${s.hint ? `<span class="seg-hint">${esc(s.hint)}</span>` : ""}
+      </td>
+      <td class="muted" id="d-prev-${si}">-</td>
+      <td>
+        <div class="drv-cell">
+          <span class="drv-lbl" title="${esc(s.q_label)}">${esc(s.q_label)}</span>
+          <input class="num-in" type="number" step="1" data-si="${si}" data-k="q" value="${s.q[y]}" oninput="onDriverInput(this)">
+        </div>
+      </td>
+      <td>
+        <div class="drv-cell">
+          <span class="drv-lbl" title="${esc(s.p_label)}">${esc(s.p_label)}</span>
+          <input class="num-in" type="number" step="1" data-si="${si}" data-k="p" value="${s.p[y]}" oninput="onDriverInput(this)">
+        </div>
+      </td>
+      <td>
+        <div class="drv-cell">
+          <span class="drv-lbl" title="${esc(s.c_label)}">${esc(s.c_label)}</span>
+          <input class="num-in cost" type="number" step="1" data-si="${si}" data-k="c" value="${s.c[y]}" oninput="onDriverInput(this)">
+        </div>
+      </td>
+      <td>
+        <div class="drv-cell">
+          <span class="drv-lbl" title="${esc(s.f_label)}">${esc(s.f_label)}</span>
+          <input class="num-in cost" type="number" step="1" data-si="${si}" data-k="f" value="${s.f[y]}" oninput="onDriverInput(this)">
+        </div>
+      </td>
+      <td>
+        <input class="num-in fix" type="number" step="5" min="5" max="90" data-si="${si}" data-k="fix_ratio" value="${s.fix_ratio}" oninput="onDriverInput(this)">
+      </td>
+      <td id="d-rev-${si}">-</td>
+      <td id="d-op-${si}">-</td>
+    </tr>
+  `).join("") + `
+    <tr class="tot-row">
+      <td>전사 합계 (내부거래 조정 반영 · ${yrLbl})</td>
+      <td id="d-tot-prev">-</td>
+      <td colspan="5" id="d-tot-meta" class="muted" style="text-align:center;">-</td>
+      <td id="d-tot-rev">-</td>
+      <td id="d-tot-op">-</td>
+    </tr>
+  `;
+  document.getElementById("drv-tbl-body").innerHTML = rowsHtml;
+}
+
+function renderSimpleTableRows() {
+  const rowsHtml = STATE.segs.map((s, si) => `
+    <tr>
+      <td class="seg-name">${esc(s.name)}</td>
       <td class="muted">${fmtMoney(s.base_rev)}</td>
-      <td><input class="num-in" type="number" step="1" data-si="${si}" data-k="g" data-yi="0" value="${s.g[0]}" oninput="onCellInput(this)"></td>
-      <td><input class="num-in" type="number" step="0.5" data-si="${si}" data-k="opm" data-yi="0" value="${s.opm[0]}" oninput="onCellInput(this)"></td>
-      <td><input class="num-in" type="number" step="1" data-si="${si}" data-k="g" data-yi="1" value="${s.g[1]}" oninput="onCellInput(this)"></td>
-      <td><input class="num-in" type="number" step="0.5" data-si="${si}" data-k="opm" data-yi="1" value="${s.opm[1]}" oninput="onCellInput(this)"></td>
-      <td><input class="num-in" type="number" step="1" data-si="${si}" data-k="g" data-yi="2" value="${s.g[2]}" oninput="onCellInput(this)"></td>
-      <td><input class="num-in" type="number" step="0.5" data-si="${si}" data-k="opm" data-yi="2" value="${s.opm[2]}" oninput="onCellInput(this)"></td>
+      <td><input class="num-in" type="number" step="1" data-si="${si}" data-k="g" data-yi="0" value="${s.g[0]}" oninput="onSimpleInput(this)"></td>
+      <td><input class="num-in" type="number" step="0.5" data-si="${si}" data-k="opm" data-yi="0" value="${s.opm[0]}" oninput="onSimpleInput(this)"></td>
+      <td><input class="num-in" type="number" step="1" data-si="${si}" data-k="g" data-yi="1" value="${s.g[1]}" oninput="onSimpleInput(this)"></td>
+      <td><input class="num-in" type="number" step="0.5" data-si="${si}" data-k="opm" data-yi="1" value="${s.opm[1]}" oninput="onSimpleInput(this)"></td>
+      <td><input class="num-in" type="number" step="1" data-si="${si}" data-k="g" data-yi="2" value="${s.g[2]}" oninput="onSimpleInput(this)"></td>
+      <td><input class="num-in" type="number" step="0.5" data-si="${si}" data-k="opm" data-yi="2" value="${s.opm[2]}" oninput="onSimpleInput(this)"></td>
       <td id="c-r0-${si}">-</td>
       <td id="c-o0-${si}">-</td>
       <td id="c-r1-${si}">-</td>
@@ -2134,7 +2377,20 @@ function renderCustomTableRows() {
   document.getElementById("cust-tbl-body").innerHTML = rowsHtml;
 }
 
-function onCellInput(el) {
+function onDriverInput(el) {
+  const si = Number(el.dataset.si);
+  const k = el.dataset.k;
+  const v = parseFloat(el.value);
+  if (k === "fix_ratio") {
+    STATE.segs[si].fix_ratio = isFinite(v) ? Math.max(5, Math.min(90, v)) : 40;
+  } else {
+    STATE.segs[si][k][STATE.driverYearIdx] = isFinite(v) ? v : 0;
+  }
+  saveState();
+  updateUI();
+}
+
+function onSimpleInput(el) {
   const si = Number(el.dataset.si);
   const k = el.dataset.k;
   const yi = Number(el.dataset.yi);
@@ -2160,83 +2416,51 @@ function onGlobalChange() {
   updateUI();
 }
 
-function fitCustomToConsensus() {
-  const elimMult = 1.0 + (STATE.elimPct / 100.0);
-  const taxKeep = Math.max(0.1, 1.0 - (STATE.taxPct / 100.0));
-  const shares = Math.max(STATE.sharesM * 1e6, 1.0);
-
-  let prevSegRevs = STATE.segs.map(s => Math.max(s.base_rev, 0.01));
-  for (let y = 0; y < 3; y++) {
-    let rawRevs = STATE.segs.map((s, si) => prevSegRevs[si] * (1.0 + s.g[y] / 100.0));
-    const curTotRev = rawRevs.reduce((a, b) => a + b, 0) * elimMult;
-
-    if (CONS.rev[y] && CONS.rev[y] > 0 && curTotRev > 0) {
-      const ratio = CONS.rev[y] / curTotRev;
-      rawRevs = rawRevs.map((r, si) => {
-        const adj = r * ratio;
-        STATE.segs[si].g[y] = Number((((adj / prevSegRevs[si]) - 1.0) * 100.0).toFixed(1));
-        return adj;
-      });
-    }
-
-    let targetOp = CONS.op[y];
-    if (targetOp === null && CONS.eps[y] !== null) {
-      targetOp = ((CONS.eps[y] * shares) / CFG.unit_mult) / taxKeep;
-    }
-    const segSumRev = rawRevs.reduce((a, b) => a + b, 0);
-    if (targetOp !== null && segSumRev > 0) {
-      const curOp = rawRevs.reduce((a, r, si) => a + r * (STATE.segs[si].opm[y] / 100.0), 0);
-      const deltaOpm = ((targetOp - curOp) / segSumRev) * 100.0;
-      STATE.segs.forEach(s => {
-        s.opm[y] = Number(Math.max(-50.0, Math.min(85.0, s.opm[y] + deltaOpm)).toFixed(1));
-      });
-    }
-    prevSegRevs = rawRevs;
-  }
-
-  const c = computeCustomModel();
-  const bVal = STATE.valMode === "Fwd PBR" ? c.estBps[STATE.basisIdx] : c.estEps[STATE.basisIdx];
-  if (CONS.tp && CONS.tp > 0 && bVal > 0) {
-    STATE.mult = Number((CONS.tp / bVal).toFixed(STATE.valMode === "Fwd PBR" ? 2 : 1));
-  }
-  saveState();
-  syncControlsFromState();
-  renderCustomTableRows();
-  updateUI();
-}
-
-function resetCustomDefaults() {
-  const modeKeep = STATE.activeMode;
-  STATE = cloneDefaultState();
-  STATE.activeMode = modeKeep;
-  try { localStorage.removeItem(CFG.storage_key); } catch (e) {}
-  syncControlsFromState();
-  renderCustomTableRows();
-  updateUI();
-}
-
-function setRightTab(idx) {
-  rightTab = idx;
-  [0, 1, 2].forEach(i => document.getElementById("ptab-" + i).classList.toggle("active", i === idx));
-  renderCharts();
-}
-
 function computeCustomModel() {
   const elimMult = 1.0 + (STATE.elimPct / 100.0);
   const taxKeep = 1.0 - (STATE.taxPct / 100.0);
   const shares = Math.max(STATE.sharesM * 1e6, 1.0);
+  const isDriver = STATE.customMethod === 'driver';
 
   const segProj = STATE.segs.map(s => {
-    const revs = [], ops = [];
-    let prev = s.base_rev;
-    for (let y = 0; y < 3; y++) {
-      const r = prev * (1.0 + s.g[y] / 100.0);
-      const o = r * (s.opm[y] / 100.0);
-      revs.push(r);
-      ops.push(o);
-      prev = r;
+    const revs = [], ops = [], opms = [], prevRevs = [];
+    if (isDriver) {
+      let prevRev = s.base_rev;
+      const baseCost = prevRev * (1.0 - (s.base_opm / 100.0));
+      const fixR = Math.max(0.05, Math.min(0.90, (s.fix_ratio || 40) / 100.0));
+      let prevVC = baseCost * (1.0 - fixR);
+      let prevFC = baseCost * fixR;
+      for (let y = 0; y < 3; y++) {
+        prevRevs.push(prevRev);
+        const qMult = 1.0 + (s.q[y] / 100.0);
+        const pMult = 1.0 + (s.p[y] / 100.0);
+        const cMult = 1.0 + (s.c[y] / 100.0);
+        const fMult = 1.0 + (s.f[y] / 100.0);
+        const rev = Math.max(0, prevRev * qMult * pMult);
+        const vc = Math.max(0, prevVC * qMult * cMult);
+        const fc = Math.max(0, prevFC * fMult);
+        const op = rev - (vc + fc);
+        const opm = rev > 0 ? (op / rev) * 100.0 : 0.0;
+        revs.push(rev);
+        ops.push(op);
+        opms.push(opm);
+        prevRev = rev;
+        prevVC = vc;
+        prevFC = fc;
+      }
+    } else {
+      let prev = s.base_rev;
+      for (let y = 0; y < 3; y++) {
+        prevRevs.push(prev);
+        const r = Math.max(0, prev * (1.0 + s.g[y] / 100.0));
+        const o = r * (s.opm[y] / 100.0);
+        revs.push(r);
+        ops.push(o);
+        opms.push(s.opm[y]);
+        prev = r;
+      }
     }
-    return { name: s.name, base_rev: s.base_rev, revs, ops };
+    return { name: s.name, base_rev: s.base_rev, prevRevs, revs, ops, opms };
   });
 
   const estRev = [0, 1, 2].map(y => segProj.reduce((a, b) => a + b.revs[y], 0) * elimMult);
@@ -2265,28 +2489,173 @@ function computeCustomModel() {
   return { segProj, estRev, estOp, estOpm, estNi, estEps, estBps, tp, upside, impliedFper, epsGap, tpGap };
 }
 
+function fitCustomToConsensus() {
+  const elimMult = 1.0 + (STATE.elimPct / 100.0);
+  const taxKeep = Math.max(0.1, 1.0 - (STATE.taxPct / 100.0));
+  const shares = Math.max(STATE.sharesM * 1e6, 1.0);
+
+  if (STATE.customMethod === 'driver') {
+    let prevRevs = STATE.segs.map(s => Math.max(s.base_rev, 0.01));
+    let prevVCs = STATE.segs.map(s => {
+      const bc = Math.max(s.base_rev, 0.01) * (1.0 - s.base_opm / 100.0);
+      return bc * (1.0 - (s.fix_ratio || 40) / 100.0);
+    });
+    let prevFCs = STATE.segs.map(s => {
+      const bc = Math.max(s.base_rev, 0.01) * (1.0 - s.base_opm / 100.0);
+      return bc * ((s.fix_ratio || 40) / 100.0);
+    });
+
+    for (let y = 0; y < 3; y++) {
+      let curRevs = STATE.segs.map((s, si) => prevRevs[si] * (1.0 + s.q[y] / 100.0) * (1.0 + s.p[y] / 100.0));
+      const curTotRev = curRevs.reduce((a, b) => a + b, 0) * elimMult;
+      if (CONS.rev[y] && CONS.rev[y] > 0 && curTotRev > 0) {
+        const rRatio = CONS.rev[y] / curTotRev;
+        curRevs = STATE.segs.map((s, si) => {
+          const newPMult = (1.0 + s.p[y] / 100.0) * rRatio;
+          s.p[y] = Number(((newPMult - 1.0) * 100.0).toFixed(1));
+          return prevRevs[si] * (1.0 + s.q[y] / 100.0) * newPMult;
+        });
+      }
+
+      let curVCs = STATE.segs.map((s, si) => prevVCs[si] * (1.0 + s.q[y] / 100.0) * (1.0 + s.c[y] / 100.0));
+      let curFCs = STATE.segs.map((s, si) => prevFCs[si] * (1.0 + s.f[y] / 100.0));
+      const segRevSum = curRevs.reduce((a, b) => a + b, 0);
+      const curCostSum = curVCs.reduce((a, b) => a + b, 0) + curFCs.reduce((a, b) => a + b, 0);
+
+      let targetOp = CONS.op[y];
+      if (targetOp === null && CONS.eps[y] !== null) {
+        targetOp = ((CONS.eps[y] * shares) / CFG.unit_mult) / taxKeep;
+      }
+      if (targetOp !== null && curCostSum > 0) {
+        const targetCostSum = segRevSum - targetOp;
+        if (targetCostSum > 0) {
+          const cRatio = Math.max(0.25, Math.min(2.8, targetCostSum / curCostSum));
+          curVCs = STATE.segs.map((s, si) => {
+            const nc = (1.0 + s.c[y] / 100.0) * cRatio;
+            s.c[y] = Number(Math.max(-65.0, Math.min(180.0, (nc - 1.0) * 100.0)).toFixed(1));
+            return prevVCs[si] * (1.0 + s.q[y] / 100.0) * (1.0 + s.c[y] / 100.0);
+          });
+          curFCs = STATE.segs.map((s, si) => {
+            const nf = (1.0 + s.f[y] / 100.0) * cRatio;
+            s.f[y] = Number(Math.max(-65.0, Math.min(180.0, (nf - 1.0) * 100.0)).toFixed(1));
+            return prevFCs[si] * (1.0 + s.f[y] / 100.0);
+          });
+        }
+      }
+      prevRevs = curRevs;
+      prevVCs = curVCs;
+      prevFCs = curFCs;
+    }
+  } else {
+    let prevSegRevs = STATE.segs.map(s => Math.max(s.base_rev, 0.01));
+    for (let y = 0; y < 3; y++) {
+      let rawRevs = STATE.segs.map((s, si) => prevSegRevs[si] * (1.0 + s.g[y] / 100.0));
+      const curTotRev = rawRevs.reduce((a, b) => a + b, 0) * elimMult;
+      if (CONS.rev[y] && CONS.rev[y] > 0 && curTotRev > 0) {
+        const ratio = CONS.rev[y] / curTotRev;
+        rawRevs = rawRevs.map((r, si) => {
+          const adj = r * ratio;
+          STATE.segs[si].g[y] = Number((((adj / prevSegRevs[si]) - 1.0) * 100.0).toFixed(1));
+          return adj;
+        });
+      }
+      let targetOp = CONS.op[y];
+      if (targetOp === null && CONS.eps[y] !== null) {
+        targetOp = ((CONS.eps[y] * shares) / CFG.unit_mult) / taxKeep;
+      }
+      const segSumRev = rawRevs.reduce((a, b) => a + b, 0);
+      if (targetOp !== null && segSumRev > 0) {
+        const curOp = rawRevs.reduce((a, r, si) => a + r * (STATE.segs[si].opm[y] / 100.0), 0);
+        const deltaOpm = ((targetOp - curOp) / segSumRev) * 100.0;
+        STATE.segs.forEach(s => {
+          s.opm[y] = Number(Math.max(-50.0, Math.min(85.0, s.opm[y] + deltaOpm)).toFixed(1));
+        });
+      }
+      prevSegRevs = rawRevs;
+    }
+  }
+
+  const c = computeCustomModel();
+  const bVal = STATE.valMode === "Fwd PBR" ? c.estBps[STATE.basisIdx] : c.estEps[STATE.basisIdx];
+  if (CONS.tp && CONS.tp > 0 && bVal > 0) {
+    STATE.mult = Number((CONS.tp / bVal).toFixed(STATE.valMode === "Fwd PBR" ? 2 : 1));
+  }
+  saveState();
+  syncControlsFromState();
+  renderDriverTable();
+  renderSimpleTableRows();
+  updateUI();
+}
+
+function resetCustomDefaults() {
+  const modeKeep = STATE.activeMode;
+  const methKeep = STATE.customMethod;
+  STATE = cloneDefaultState();
+  STATE.activeMode = modeKeep;
+  STATE.customMethod = methKeep;
+  try { localStorage.removeItem(CFG.storage_key); } catch (e) {}
+  syncControlsFromState();
+  renderDriverTable();
+  renderSimpleTableRows();
+  updateUI();
+}
+
+function setRightTab(idx) {
+  rightTab = idx;
+  [0, 1, 2].forEach(i => document.getElementById("ptab-" + i).classList.toggle("active", i === idx));
+  renderCharts();
+}
+
 function updateUI() {
   lastCalc = computeCustomModel();
   const c = lastCalc;
   const [y1, y2] = CFG.est_years;
   const histLastRev = CFG.hist_rev[CFG.hist_rev.length - 1];
 
+  const dy = STATE.driverYearIdx;
   c.segProj.forEach((sp, si) => {
-    document.getElementById(`c-r0-${si}`).textContent = fmtMoney(sp.revs[0]);
-    document.getElementById(`c-o0-${si}`).textContent = fmtMoney(sp.ops[0]);
-    document.getElementById(`c-r1-${si}`).textContent = fmtMoney(sp.revs[1]);
-    document.getElementById(`c-o1-${si}`).textContent = fmtMoney(sp.ops[1]);
+    const pEl = document.getElementById(`d-prev-${si}`);
+    if (pEl) {
+      const prevR = sp.prevRevs[dy];
+      const curR = sp.revs[dy];
+      const gPct = prevR > 0 ? ((curR - prevR) / prevR) * 100.0 : 0;
+      pEl.textContent = fmtMoney(prevR);
+      document.getElementById(`d-rev-${si}`).innerHTML = `<b>${fmtMoney(curR)}</b> <span class="${gPct >= 0 ? 'pos' : 'neg'}">(${fmtPct(gPct, true)})</span>`;
+      document.getElementById(`d-op-${si}`).innerHTML = `<b>${fmtMoney(sp.ops[dy])}</b> <span class="muted">(${sp.opms[dy].toFixed(1)}%)</span>`;
+    }
   });
-  document.getElementById("tot-base").textContent = fmtMoney(histLastRev);
-  [0, 1, 2].forEach(y => {
-    const prevR = y === 0 ? histLastRev : c.estRev[y - 1];
-    const gTot = prevR > 0 ? ((c.estRev[y] - prevR) / prevR) * 100.0 : null;
-    document.getElementById(`tot-m${y}`).textContent = `${fmtPct(gTot, true)} / OPM ${c.estOpm[y].toFixed(1)}%`;
+  const dTotPrev = dy === 0 ? histLastRev : c.estRev[dy - 1];
+  const dTotG = dTotPrev > 0 ? ((c.estRev[dy] - dTotPrev) / dTotPrev) * 100.0 : 0;
+  const dtPrevEl = document.getElementById("d-tot-prev");
+  if (dtPrevEl) {
+    dtPrevEl.textContent = fmtMoney(dTotPrev);
+    document.getElementById("d-tot-meta").textContent = `추정 EPS ${fmtPrice(c.estEps[dy])} · 전사 성장률 ${fmtPct(dTotG, true)} · 전사 OPM ${c.estOpm[dy].toFixed(1)}%`;
+    document.getElementById("d-tot-rev").innerHTML = `${fmtMoney(c.estRev[dy])} <span class="${dTotG >= 0 ? 'pos' : 'neg'}">(${fmtPct(dTotG, true)})</span>`;
+    document.getElementById("d-tot-op").innerHTML = `${fmtMoney(c.estOp[dy])} (${c.estOpm[dy].toFixed(1)}%)`;
+  }
+
+  c.segProj.forEach((sp, si) => {
+    const r0El = document.getElementById(`c-r0-${si}`);
+    if (r0El) {
+      r0El.textContent = fmtMoney(sp.revs[0]);
+      document.getElementById(`c-o0-${si}`).textContent = fmtMoney(sp.ops[0]);
+      document.getElementById(`c-r1-${si}`).textContent = fmtMoney(sp.revs[1]);
+      document.getElementById(`c-o1-${si}`).textContent = fmtMoney(sp.ops[1]);
+    }
   });
-  document.getElementById("tot-r0").textContent = fmtMoney(c.estRev[0]);
-  document.getElementById("tot-o0").textContent = fmtMoney(c.estOp[0]);
-  document.getElementById("tot-r1").textContent = fmtMoney(c.estRev[1]);
-  document.getElementById("tot-o1").textContent = fmtMoney(c.estOp[1]);
+  const tbEl = document.getElementById("tot-base");
+  if (tbEl) {
+    tbEl.textContent = fmtMoney(histLastRev);
+    [0, 1, 2].forEach(y => {
+      const prevR = y === 0 ? histLastRev : c.estRev[y - 1];
+      const gTot = prevR > 0 ? ((c.estRev[y] - prevR) / prevR) * 100.0 : null;
+      document.getElementById(`tot-m${y}`).textContent = `${fmtPct(gTot, true)} / OPM ${c.estOpm[y].toFixed(1)}%`;
+    });
+    document.getElementById("tot-r0").textContent = fmtMoney(c.estRev[0]);
+    document.getElementById("tot-o0").textContent = fmtMoney(c.estOp[0]);
+    document.getElementById("tot-r1").textContent = fmtMoney(c.estRev[1]);
+    document.getElementById("tot-o1").textContent = fmtMoney(c.estOp[1]);
+  }
 
   if (STATE.activeMode === 'consensus') {
     const consUp = (CONS.tp && CFG.price > 0) ? ((CONS.tp - CFG.price) / CFG.price) * 100.0 : null;
@@ -2295,7 +2664,7 @@ function updateUI() {
     document.getElementById("kpi-1-val").textContent = fmtPrice(CONS.tp);
     document.getElementById("kpi-1-sub").innerHTML = consUp !== null
       ? `현재가 대비 <span class="${consUp >= 0 ? 'pos' : 'neg'}">${fmtPct(consUp, true)}</span>` + (consTpPer ? ` (목표 PER ${consTpPer.toFixed(1)}x)` : "")
-      : CONS.source;
+      : esc(CONS.source);
 
     document.getElementById("kpi-2-lbl").textContent = `컨센서스 EPS (${y1} / ${y2})`;
     document.getElementById("kpi-2-val").textContent = `${fmtPrice(CONS.eps[0])} / ${fmtPrice(CONS.eps[1])}`;
@@ -2315,7 +2684,8 @@ function updateUI() {
     document.getElementById("kpi-4-val").textContent = `${fmtMoney(CONS.rev[0])} / ${fmtMoney(CONS.op[0])} ${CFG.unit}`;
     document.getElementById("kpi-4-sub").textContent = `${y1} OPM ${fmtPct(CONS.opm[0])} → ${y2} OPM ${fmtPct(CONS.opm[1])}`;
   } else {
-    document.getElementById("kpi-1-lbl").textContent = "커스텀 목표주가 (내 산출)";
+    const methTag = STATE.customMethod === 'driver' ? '드라이버 계산식' : '간편 입력';
+    document.getElementById("kpi-1-lbl").textContent = `커스텀 목표주가 (${methTag})`;
     document.getElementById("kpi-1-val").textContent = fmtPrice(c.tp);
     document.getElementById("kpi-1-sub").innerHTML = c.upside !== null
       ? `현재가 대비 <span class="${c.upside >= 0 ? 'pos' : 'neg'}">${fmtPct(c.upside, true)}</span> (${STATE.valMode} ${STATE.mult}x)`
@@ -2507,7 +2877,7 @@ function copyToNotion() {
   const lines = [
     `### 📌 ${CFG.company} (${CFG.ticker}) 컨센서스 vs 커스텀 이익 추정`,
     `- **컨센서스 (${CONS.source}):** 목표주가 **${fmtPrice(CONS.tp)}** | ${y1} EPS **${fmtPrice(CONS.eps[0])}** | ${y2} EPS **${fmtPrice(CONS.eps[1])}**`,
-    `- **커스텀 (내 추정 → 상단 DB 속성 입력값):** \`Val_Method\` = **${STATE.valMode}** | \`My_EPS_FY1\` = **${epsOut}** | \`My_BPS_FY1\` = **${bpsOut}** | \`Target_Multiple\` = **${STATE.mult}** → 목표주가 **${fmtPrice(c.tp)}** (현재가 대비 **${fmtPct(c.upside, true)}**, 컨센 괴리 **${fmtPct(c.epsGap, true)}**)`,
+    `- **커스텀 (상단 DB 속성 입력값):** \`Val_Method\` = **${STATE.valMode}** | \`My_EPS_FY1\` = **${epsOut}** | \`My_BPS_FY1\` = **${bpsOut}** | \`Target_Multiple\` = **${STATE.mult}** → 목표주가 **${fmtPrice(c.tp)}** (현재가 대비 **${fmtPct(c.upside, true)}**, 컨센 괴리 **${fmtPct(c.epsGap, true)}**)`,
     ``,
     `| 구분 (${CFG.unit}) | ${y1} 컨센 | ${y1} 커스텀 | ${y2} 컨센 | ${y2} 커스텀 | ${y3} 커스텀 |`,
     `| :--- | :---: | :---: | :---: | :---: | :---: |`,
@@ -2516,10 +2886,19 @@ function copyToNotion() {
     `| **전사 OPM (%)** | ${fmtPct(CONS.opm[0])} | ${fmtPct(c.estOpm[0])} | ${fmtPct(CONS.opm[1])} | ${fmtPct(c.estOpm[1])} | ${fmtPct(c.estOpm[2])} |`,
     `| **EPS** | ${fmtPrice(CONS.eps[0])} | ${fmtPrice(c.estEps[0])} | ${fmtPrice(CONS.eps[1])} | ${fmtPrice(c.estEps[1])} | ${fmtPrice(c.estEps[2])} |`,
   ];
-  c.segProj.forEach((sp, si) => {
-    const s = STATE.segs[si];
-    lines.push(`| ▸ ${sp.name} (커스텀) | - | ${fmtMoney(sp.revs[0])} (${s.opm[0]}%) | - | ${fmtMoney(sp.revs[1])} (${s.opm[1]}%) | ${fmtMoney(sp.revs[2])} (${s.opm[2]}%) |`);
+  c.segProj.forEach((sp) => {
+    lines.push(`| ▸ ${sp.name} (커스텀) | - | ${fmtMoney(sp.revs[0])} (${sp.opms[0].toFixed(1)}%) | - | ${fmtMoney(sp.revs[1])} (${sp.opms[1].toFixed(1)}%) | ${fmtMoney(sp.revs[2])} (${sp.opms[2].toFixed(1)}%) |`);
   });
+
+  if (STATE.customMethod === 'driver') {
+    lines.push(``);
+    lines.push(`#### 🧮 사업부별 핵심 동인 가정 (${y1} 기준: Q·P·C·F)`);
+    lines.push(`| 사업부문 | 물량·가동률(Q) | 판가·믹스(P) | 변동원가(C) | 고정비·CAPEX(F) | 고정비 비중 |`);
+    lines.push(`| :--- | :---: | :---: | :---: | :---: | :---: |`);
+    STATE.segs.forEach(s => {
+      lines.push(`| **${s.name}** | ${s.q_label} **${fmtPct(s.q[0], true)}** | ${s.p_label} **${fmtPct(s.p[0], true)}** | ${s.c_label} **${fmtPct(s.c[0], true)}** | ${s.f_label} **${fmtPct(s.f[0], true)}** | ${s.fix_ratio}% |`);
+    });
+  }
 
   const md = lines.join("\\n");
   const done = () => {
@@ -2546,7 +2925,8 @@ function fallbackCopy(text, cb) {
 
 syncControlsFromState();
 renderStaticHeadersAndTables();
-setMode(STATE.activeMode);
+syncPanelsVisibility();
+updateUI();
 window.addEventListener('resize', () => {
   Plotly.Plots.resize('plot-rev');
   Plotly.Plots.resize('plot-prof');
@@ -2613,7 +2993,6 @@ def b_labeled_bullet(label: str, text: str) -> dict:
 
 
 def b_toggle(title: str, children: list[dict]) -> dict:
-    """노션 API 2단 중첩 준수 (toggle -> flat paragraph/bullet 리스트만 허용)."""
     return {
         "object": "block",
         "type": "toggle",
@@ -2914,7 +3293,7 @@ def build_company_artifacts(
     blocks.append(b_heading(2, "• 향후 이익 추정 (컨센서스 vs 커스텀)"))
     blocks.append(
         b_para(
-            "💡 [📊 컨센서스]에서 네이버 증권 컨센서스(3개년)를 확인하고, [✏️ 커스텀]에서 위 사업부별 매출·영업이익 동인을 근거로 성장률·OPM·배수를 직접 입력해 비교하세요. 확정 시나리오는 [📋 노션 표 복사]로 [AUTO_SEG_END] 아래에 붙여넣어 보존합니다.",
+            "💡 [📊 컨센서스]에서 네이버 증권 컨센서스를 확인하고, [✏️ 커스텀] → [🧮 드라이버 계산식]에서 사업부별 물량(Q)·판가(P)·원가(C)·고정비(F) 변수를 직접 조정해 이익과 목표주가를 산출하세요.",
             color="gray",
             italic=True,
         )
@@ -2942,7 +3321,7 @@ def build_company_artifacts(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Auto-build segment charts, P&L drivers & Consensus/Custom forecast board in Notion.")
+    parser = argparse.ArgumentParser(description="Auto-build segment charts, P&L drivers & Driver-based forecast simulator in Notion.")
     parser.add_argument("--ticker", default="", help="특정 티커만 실행 (예: 005930 또는 NVDA)")
     parser.add_argument("--stage", default="Research", help="티커 미지정 시 대상 Stage (기본: Research)")
     parser.add_argument("--start-year", type=int, default=2020, help="시계열 시작 연도 (기본: 2020)")
@@ -2993,7 +3372,7 @@ def main() -> None:
             if stg == args.stage:
                 targets.append(p)
 
-    print(f"[INFO] Segment + P&L Drivers sync targets={len(targets)} | StartYear={args.start_year} | Models={gemini_models[:4]}")
+    print(f"[INFO] Segment + Driver Formula sync targets={len(targets)} | StartYear={args.start_year} | Models={gemini_models[:4]}")
     if not targets:
         print(f"[ERROR] No matching company found (ticker='{target_ticker}', stage='{args.stage}')")
         sys.exit(1)
