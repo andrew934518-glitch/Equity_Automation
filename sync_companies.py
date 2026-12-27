@@ -1,18 +1,28 @@
 import io
+import json
 import os
 import re
 import time
 import zipfile
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone, timedelta
+from pathlib import Path
 
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 import requests
 import yfinance as yf
 
 NOTION_TOKEN = os.environ["NOTION_TOKEN"].strip()
 COMPANIES_DB_ID = os.environ["NOTION_COMPANIES_DB_ID"].strip()
+FINANCIALS_DB_ID = os.environ["NOTION_FINANCIALS_DB_ID"].strip()
+FILINGS_DB_ID = os.environ["NOTION_FILINGS_DB_ID"].strip()
 DART_API_KEY = os.environ["DART_API_KEY"].strip()
 SEC_USER_AGENT = os.environ["SEC_USER_AGENT"].strip()
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GITHUB_REPO = os.environ.get("GITHUB_REPOSITORY", "").strip()
 
 NOTION_HEADERS = {
     "Authorization": f"Bearer {NOTION_TOKEN}",
@@ -24,6 +34,9 @@ SEC_HEADERS = {
     "Accept-Encoding": "gzip, deflate",
 }
 KST = timezone(timedelta(hours=9))
+DOCS_DIR = Path("docs")
+CHARTS_DIR = DOCS_DIR / "charts"
+CHARTS_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def clean_notion_id(raw_id: str) -> str:
@@ -43,12 +56,13 @@ def notion_request(method: str, url: str, json_body: dict | None = None) -> dict
             wait = int(resp.headers.get("Retry-After", 2 ** attempt))
             time.sleep(wait)
             continue
-        resp.raise_for_status()
+        if resp.status_code >= 400:
+            raise RuntimeError(f"Notion {resp.status_code} {url}: {resp.text[:400]}")
         return resp.json()
     raise RuntimeError(f"Notion API failed after retries: {url}")
 
 
-def query_all_companies(db_id: str) -> list[dict]:
+def query_all_pages(db_id: str) -> list[dict]:
     url = f"https://api.notion.com/v1/databases/{db_id}/query"
     results = []
     payload = {"page_size": 100}
@@ -61,6 +75,38 @@ def query_all_companies(db_id: str) -> list[dict]:
     return results
 
 
+def get_db_schema(db_id: str) -> dict:
+    return notion_request("GET", f"https://api.notion.com/v1/databases/{db_id}")
+
+
+def ensure_db_properties(db_id: str, required_props: dict) -> dict:
+    schema = get_db_schema(db_id)
+    existing = schema.get("properties", {})
+    missing = {k: v for k, v in required_props.items() if k not in existing}
+    if missing:
+        notion_request(
+            "PATCH",
+            f"https://api.notion.com/v1/databases/{db_id}",
+            {"properties": missing},
+        )
+        schema = get_db_schema(db_id)
+    return schema.get("properties", {})
+
+
+def find_prop_by_type(props: dict, ptype: str, target_db_id: str | None = None) -> str | None:
+    target_clean = clean_notion_id(target_db_id) if target_db_id else None
+    for name, meta in props.items():
+        if meta.get("type") != ptype:
+            continue
+        if ptype == "relation" and target_clean:
+            rel_db = meta.get("relation", {}).get("database_id", "")
+            if rel_db and clean_notion_id(rel_db) == target_clean:
+                return name
+        else:
+            return name
+    return None
+
+
 def get_text(props: dict, key: str) -> str:
     prop = props.get(key, {})
     ptype = prop.get("type")
@@ -71,6 +117,18 @@ def get_text(props: dict, key: str) -> str:
     if ptype == "select":
         sel = prop.get("select")
         return sel["name"].strip() if sel else ""
+    return ""
+
+
+def rt(text: str, limit: int = 1900) -> dict:
+    s = (text or "").strip()[:limit]
+    return {"rich_text": [{"text": {"content": s}}]} if s else {"rich_text": []}
+
+
+def get_pages_base_url() -> str:
+    if "/" in GITHUB_REPO:
+        owner, repo = GITHUB_REPO.split("/", 1)
+        return f"https://{owner}.github.io/{repo}"
     return ""
 
 
@@ -91,8 +149,7 @@ def load_dart_corp_map() -> dict[str, str]:
     resp.raise_for_status()
     mapping = {}
     with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
-        xml_name = zf.namelist()[0]
-        root = ET.fromstring(zf.read(xml_name))
+        root = ET.fromstring(zf.read(zf.namelist()[0]))
         for item in root.findall("list"):
             stock_code = (item.findtext("stock_code") or "").strip()
             corp_code = (item.findtext("corp_code") or "").strip()
@@ -125,9 +182,13 @@ def parse_amount(val: str | None) -> float | None:
         return None
 
 
-def fetch_dart_financials(corp_code: str) -> tuple[float | None, float | None, float | None]:
+def fetch_dart_annual_history(corp_code: str, max_years: int = 6) -> list[dict]:
     cur_year = datetime.now(KST).year
-    for year in (cur_year, cur_year - 1, cur_year - 2):
+    records = []
+    for year in range(cur_year, cur_year - max_years - 2, -1):
+        if len(records) >= max_years:
+            break
+        found = None
         for fs_div in ("CFS", "OFS"):
             url = "https://opendart.fss.or.kr/api/fnlttSinglAcntAll.json"
             params = {
@@ -137,58 +198,96 @@ def fetch_dart_financials(corp_code: str) -> tuple[float | None, float | None, f
                 "reprt_code": "11011",
                 "fs_div": fs_div,
             }
-            resp = requests.get(url, params=params, timeout=30)
-            resp.raise_for_status()
-            data = resp.json()
+            try:
+                resp = requests.get(url, params=params, timeout=30)
+                resp.raise_for_status()
+                data = resp.json()
+            except Exception:
+                continue
             if data.get("status") != "000":
                 continue
 
             rev = op_inc = net_parent = net_total = None
+            eq_parent = eq_total = liab_total = None
+
             for row in data.get("list", []):
-                if row.get("sj_div") not in ("IS", "CIS"):
-                    continue
+                sj = row.get("sj_div")
                 aid = (row.get("account_id") or "").strip()
                 anm = (row.get("account_nm") or "").replace(" ", "").strip()
                 amt = parse_amount(row.get("thstrm_amount"))
                 if amt is None:
                     continue
 
-                if rev is None and (
-                    aid in ("ifrs-full_Revenue", "ifrs_Revenue")
-                    or anm in ("매출액", "영업수익", "수익(매출액)")
-                ):
-                    rev = amt
-                elif op_inc is None and (
-                    aid == "dart_OperatingIncomeLoss"
-                    or anm in ("영업이익", "영업이익(손실)")
-                ):
-                    op_inc = amt
-                elif net_parent is None and (
-                    aid in (
-                        "ifrs-full_ProfitLossAttributableToOwnersOfParent",
-                        "ifrs_ProfitLossAttributableToOwnersOfParent",
-                    )
-                    or ("지배기업" in anm and "순이익" in anm)
-                ):
-                    net_parent = amt
-                elif net_total is None and (
-                    aid in ("ifrs-full_ProfitLoss", "ifrs_ProfitLoss")
-                    or anm in ("당기순이익", "당기순이익(손실)")
-                ):
-                    net_total = amt
+                if sj in ("IS", "CIS"):
+                    if rev is None and (
+                        aid in ("ifrs-full_Revenue", "ifrs_Revenue")
+                        or anm in ("매출액", "영업수익", "수익(매출액)")
+                    ):
+                        rev = amt
+                    elif op_inc is None and (
+                        aid == "dart_OperatingIncomeLoss"
+                        or anm in ("영업이익", "영업이익(손실)")
+                    ):
+                        op_inc = amt
+                    elif net_parent is None and (
+                        aid in (
+                            "ifrs-full_ProfitLossAttributableToOwnersOfParent",
+                            "ifrs_ProfitLossAttributableToOwnersOfParent",
+                        )
+                        or ("지배기업" in anm and ("순이익" in anm or "당기순이익" in anm))
+                    ):
+                        net_parent = amt
+                    elif net_total is None and (
+                        aid in ("ifrs-full_ProfitLoss", "ifrs_ProfitLoss")
+                        or anm in ("당기순이익", "당기순이익(손실)")
+                    ):
+                        net_total = amt
+                elif sj == "BS":
+                    if eq_parent is None and (
+                        aid in ("ifrs-full_EquityAttributableToOwnersOfParent", "ifrs_EquityAttributableToOwnersOfParent")
+                        or ("지배기업" in anm and "자본" in anm)
+                    ):
+                        eq_parent = amt
+                    elif eq_total is None and (
+                        aid in ("ifrs-full_Equity", "ifrs_Equity")
+                        or anm in ("자본총계",)
+                    ):
+                        eq_total = amt
+                    elif liab_total is None and (
+                        aid in ("ifrs-full_Liabilities", "ifrs_Liabilities")
+                        or anm in ("부채총계",)
+                    ):
+                        liab_total = amt
 
             net_inc = net_parent if net_parent is not None else net_total
-            if rev is not None and op_inc is not None:
-                return rev, op_inc, net_inc
-    return None, None, None
+            equity = eq_parent if eq_parent is not None else eq_total
+            if rev is not None or op_inc is not None or net_inc is not None:
+                found = {
+                    "year": year,
+                    "end_date": f"{year}-12-31",
+                    "revenue": rev,
+                    "op_income": op_inc,
+                    "net_income": net_inc,
+                    "equity": equity,
+                    "liabilities": liab_total,
+                }
+                break
+        if found:
+            records.append(found)
+        time.sleep(0.12)
+
+    records.sort(key=lambda x: x["year"])
+    return records
 
 
-def extract_latest_sec_annual(facts: dict, concepts: list[str]) -> float | None:
-    candidates = []
-    for taxonomy in ("us-gaap", "ifrs-full"):
+def extract_sec_annual_series(
+    facts: dict, concepts: list[str], unit_key: str = "USD", is_instant: bool = False
+) -> dict[int, tuple[str, float]]:
+    by_year: dict[int, tuple[str, str, float]] = {}
+    for taxonomy in ("us-gaap", "ifrs-full", "dei"):
         tax_dict = facts.get(taxonomy, {})
         for concept in concepts:
-            units = tax_dict.get(concept, {}).get("units", {}).get("USD", [])
+            units = tax_dict.get(concept, {}).get("units", {}).get(unit_key, [])
             for item in units:
                 if item.get("form") not in ("10-K", "10-K/A", "20-F", "20-F/A"):
                     continue
@@ -198,7 +297,7 @@ def extract_latest_sec_annual(facts: dict, concepts: list[str]) -> float | None:
                 filed = item.get("filed", "")
                 if val is None or not end:
                     continue
-                if start:
+                if not is_instant and start:
                     try:
                         days = (
                             datetime.strptime(end, "%Y-%m-%d")
@@ -208,20 +307,20 @@ def extract_latest_sec_annual(facts: dict, concepts: list[str]) -> float | None:
                             continue
                     except ValueError:
                         continue
-                candidates.append((end, filed, float(val)))
-    if not candidates:
-        return None
-    candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
-    return candidates[0][2]
+                year = int(end[:4])
+                prev = by_year.get(year)
+                if prev is None or (end, filed) > (prev[0], prev[1]):
+                    by_year[year] = (end, filed, float(val))
+    return {y: (v[0], v[2]) for y, v in by_year.items()}
 
 
-def fetch_sec_financials(cik: str) -> tuple[float | None, float | None, float | None]:
+def fetch_sec_annual_history(cik: str, max_years: int = 6) -> list[dict]:
     url = f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik.zfill(10)}.json"
     resp = requests.get(url, headers=SEC_HEADERS, timeout=30)
     resp.raise_for_status()
     facts = resp.json().get("facts", {})
 
-    rev = extract_latest_sec_annual(
+    rev_s = extract_sec_annual_series(
         facts,
         [
             "Revenues",
@@ -230,15 +329,73 @@ def fetch_sec_financials(cik: str) -> tuple[float | None, float | None, float | 
             "Revenue",
         ],
     )
-    op_inc = extract_latest_sec_annual(
-        facts,
-        ["OperatingIncomeLoss", "ProfitLossFromOperatingActivities"],
+    op_s = extract_sec_annual_series(
+        facts, ["OperatingIncomeLoss", "ProfitLossFromOperatingActivities"]
     )
-    net_inc = extract_latest_sec_annual(
-        facts,
-        ["NetIncomeLoss", "ProfitLossAttributableToOwnersOfParent", "ProfitLoss"],
+    ni_s = extract_sec_annual_series(
+        facts, ["NetIncomeLoss", "ProfitLossAttributableToOwnersOfParent", "ProfitLoss"]
     )
-    return rev, op_inc, net_inc
+    eq_s = extract_sec_annual_series(
+        facts,
+        [
+            "StockholdersEquity",
+            "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest",
+            "Equity",
+        ],
+        is_instant=True,
+    )
+    liab_s = extract_sec_annual_series(facts, ["Liabilities"], is_instant=True)
+
+    all_years = sorted(set(rev_s) | set(ni_s) | set(op_s))[-max_years:]
+    records = []
+    for y in all_years:
+        end_date = (rev_s.get(y) or ni_s.get(y) or op_s.get(y) or (f"{y}-12-31", None))[0]
+        records.append({
+            "year": y,
+            "end_date": end_date,
+            "revenue": rev_s.get(y, (None, None))[1],
+            "op_income": op_s.get(y, (None, None))[1],
+            "net_income": ni_s.get(y, (None, None))[1],
+            "equity": eq_s.get(y, (None, None))[1],
+            "liabilities": liab_s.get(y, (None, None))[1],
+        })
+    return records
+
+
+def enrich_annual_records(records: list[dict], current_shares: float | None) -> list[dict]:
+    records = sorted(records, key=lambda x: x["year"])
+    for i, r in enumerate(records):
+        rev = r["revenue"]
+        op = r["op_income"]
+        ni = r["net_income"]
+        eq = r["equity"]
+        liab = r["liabilities"]
+
+        r["opm"] = round(op / rev, 4) if (rev and op is not None and rev > 0) else None
+        r["roe"] = round(ni / eq, 4) if (eq and ni is not None and eq > 0) else None
+        r["debt_ratio"] = round(liab / eq, 4) if (eq and liab is not None and eq > 0) else None
+
+        if i > 0:
+            prev_rev = records[i - 1]["revenue"]
+            prev_op = records[i - 1]["op_income"]
+            r["rev_yoy"] = (
+                round((rev - prev_rev) / abs(prev_rev), 4)
+                if (rev is not None and prev_rev and prev_rev > 0)
+                else None
+            )
+            r["op_yoy"] = (
+                round((op - prev_op) / abs(prev_op), 4)
+                if (op is not None and prev_op and prev_op > 0)
+                else None
+            )
+        else:
+            r["rev_yoy"] = None
+            r["op_yoy"] = None
+
+        # 액면분할 왜곡 방지를 위해 수정주가 기준 현재 주식수로 EPS/BPS 산출
+        r["eps"] = (ni / current_shares) if (ni is not None and current_shares and current_shares > 0) else None
+        r["bps"] = (eq / current_shares) if (eq is not None and current_shares and current_shares > 0) else None
+    return records[-5:]
 
 
 def to_yf_symbol(market: str, exchange: str, ticker: str) -> str:
@@ -248,13 +405,14 @@ def to_yf_symbol(market: str, exchange: str, ticker: str) -> str:
     return ticker.upper().replace(".", "-")
 
 
-def fetch_market_data(symbol: str) -> tuple[float | None, float | None, float | None, float | None]:
+def fetch_market_and_history(symbol: str) -> dict:
     t = yf.Ticker(symbol)
-    price = market_cap = yf_pe = yf_opm = None
+    price = mcap = shares = yf_pe = yf_pb = yf_opm = yf_roe = None
     try:
         fi = t.fast_info
         price = fi.get("lastPrice") or fi.get("previousClose")
-        market_cap = fi.get("marketCap")
+        mcap = fi.get("marketCap")
+        shares = fi.get("shares")
     except Exception:
         pass
 
@@ -262,44 +420,431 @@ def fetch_market_data(symbol: str) -> tuple[float | None, float | None, float | 
         info = t.info or {}
         if price is None:
             price = info.get("currentPrice") or info.get("regularMarketPrice")
-        if market_cap is None:
-            market_cap = info.get("marketCap")
+        if mcap is None:
+            mcap = info.get("marketCap")
+        if shares is None:
+            shares = info.get("sharesOutstanding")
         yf_pe = info.get("trailingPE")
+        yf_pb = info.get("priceToBook")
         yf_opm = info.get("operatingMargins")
+        yf_roe = info.get("returnOnEquity")
     except Exception:
         pass
 
-    if price is None:
-        hist = t.history(period="5d")
-        if not hist.empty:
+    hist = pd.DataFrame()
+    try:
+        hist = t.history(period="5y", interval="1wk")
+        if price is None and not hist.empty:
             price = float(hist["Close"].dropna().iloc[-1])
+    except Exception:
+        pass
 
-    return (
-        float(price) if price is not None else None,
-        float(market_cap) if market_cap is not None else None,
-        float(yf_pe) if yf_pe is not None else None,
-        float(yf_opm) if yf_opm is not None else None,
+    if shares is None and price and mcap and price > 0:
+        shares = mcap / price
+
+    return {
+        "price": float(price) if price is not None else None,
+        "market_cap": float(mcap) if mcap is not None else None,
+        "shares": float(shares) if shares is not None else None,
+        "yf_pe": float(yf_pe) if yf_pe is not None else None,
+        "yf_pb": float(yf_pb) if yf_pb is not None else None,
+        "yf_opm": float(yf_opm) if yf_opm is not None else None,
+        "yf_roe": float(yf_roe) if yf_roe is not None else None,
+        "hist": hist,
+    }
+
+
+def sanitize_ratio(val: float | None, max_val: float = 500.0) -> float | None:
+    if val is None or val <= 0 or val > max_val or np.isnan(val) or np.isinf(val):
+        return None
+    return round(float(val), 2)
+
+
+def build_band_chart(
+    company_name: str,
+    market: str,
+    ticker: str,
+    currency: str,
+    hist: pd.DataFrame,
+    annual_5y: list[dict],
+) -> str | None:
+    if hist is None or hist.empty or not annual_5y:
+        return None
+
+    df = hist[["Close"]].dropna().copy()
+    df.index = pd.to_datetime(df.index).tz_localize(None).astype("datetime64[ns]")
+    df = df.sort_index()
+    df.index.name = "date"
+
+    fin_df = pd.DataFrame(
+        [
+            {
+                "date": pd.to_datetime(r["end_date"]),
+                "eps": r.get("eps"),
+                "bps": r.get("bps"),
+            }
+            for r in annual_5y
+        ]
+    )
+    fin_df["date"] = fin_df["date"].astype("datetime64[ns]")
+    fin_df = fin_df.sort_values("date")
+
+    merged = pd.merge_asof(df.reset_index(), fin_df, on="date", direction="backward")
+    merged["eps"] = merged["eps"].bfill()
+    merged["bps"] = merged["bps"].bfill()
+
+    fig = make_subplots(
+        rows=2,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.10,
+        subplot_titles=(
+            f"{company_name} ({ticker}) — 5Y PER Band",
+            f"{company_name} ({ticker}) — 5Y PBR Band",
+        ),
+    )
+
+    band_colors = ["#22c55e", "#38bdf8", "#facc15", "#fb923c", "#ef4444"]
+
+    valid_pe = merged[(merged["eps"].notna()) & (merged["eps"] > 0)].copy()
+    if len(valid_pe) >= 10:
+        pe_series = (valid_pe["Close"] / valid_pe["eps"]).clip(lower=1, upper=300)
+        qs = sorted(set(round(float(pe_series.quantile(q)), 1) for q in (0.10, 0.25, 0.50, 0.75, 0.90)))
+        for mult, col in zip(qs, band_colors):
+            fig.add_trace(
+                go.Scatter(
+                    x=valid_pe["date"],
+                    y=valid_pe["eps"] * mult,
+                    mode="lines",
+                    name=f"PER {mult}x",
+                    line=dict(color=col, width=1.2, dash="dot"),
+                ),
+                row=1,
+                col=1,
+            )
+    fig.add_trace(
+        go.Scatter(
+            x=merged["date"],
+            y=merged["Close"],
+            mode="lines",
+            name=f"Price ({currency})",
+            line=dict(color="#ffffff", width=2.2),
+        ),
+        row=1,
+        col=1,
+    )
+
+    valid_pb = merged[(merged["bps"].notna()) & (merged["bps"] > 0)].copy()
+    if len(valid_pb) >= 10:
+        pb_series = (valid_pb["Close"] / valid_pb["bps"]).clip(lower=0.1, upper=100)
+        qs = sorted(set(round(float(pb_series.quantile(q)), 2) for q in (0.10, 0.25, 0.50, 0.75, 0.90)))
+        for mult, col in zip(qs, band_colors):
+            fig.add_trace(
+                go.Scatter(
+                    x=valid_pb["date"],
+                    y=valid_pb["bps"] * mult,
+                    mode="lines",
+                    name=f"PBR {mult}x",
+                    line=dict(color=col, width=1.2, dash="dot"),
+                ),
+                row=2,
+                col=1,
+            )
+    fig.add_trace(
+        go.Scatter(
+            x=merged["date"],
+            y=merged["Close"],
+            mode="lines",
+            name=f"Price ({currency})",
+            showlegend=False,
+            line=dict(color="#ffffff", width=2.2),
+        ),
+        row=2,
+        col=1,
+    )
+
+    fig.update_layout(
+        template="plotly_dark",
+        paper_bgcolor="#191919",
+        plot_bgcolor="#191919",
+        height=680,
+        margin=dict(l=50, r=30, t=60, b=40),
+        legend=dict(orientation="h", yanchor="bottom", y=-0.15, xanchor="center", x=0.5),
+        hovermode="x unified",
+    )
+
+    filename = f"{market}_{ticker}.html"
+    fig.write_html(CHARTS_DIR / filename, include_plotlyjs="cdn", full_html=True)
+    return filename
+
+
+def ensure_chart_embed_on_page(page_id: str, chart_url: str) -> None:
+    if not chart_url:
+        return
+    data = notion_request("GET", f"https://api.notion.com/v1/blocks/{page_id}/children?page_size=50")
+    for blk in data.get("results", []):
+        if blk.get("type") == "embed":
+            existing_url = blk.get("embed", {}).get("url", "")
+            if chart_url in existing_url:
+                return
+    notion_request(
+        "PATCH",
+        f"https://api.notion.com/v1/blocks/{page_id}/children",
+        {
+            "children": [
+                {
+                    "object": "block",
+                    "type": "heading_3",
+                    "heading_3": {
+                        "rich_text": [{"type": "text", "text": {"content": "5Y PER / PBR Valuation Band"}}]
+                    },
+                },
+                {
+                    "object": "block",
+                    "type": "embed",
+                    "embed": {"url": chart_url},
+                },
+            ]
+        },
     )
 
 
-def sanitize_per(per: float | None) -> float | None:
-    if per is None or per <= 0 or per > 500:
-        return None
-    return round(per, 2)
+def fetch_recent_dart_filings(corp_code: str, limit: int = 3) -> list[dict]:
+    bgn_de = (datetime.now(KST) - timedelta(days=180)).strftime("%Y%m%d")
+    url = "https://opendart.fss.or.kr/api/list.json"
+    params = {
+        "crtfc_key": DART_API_KEY,
+        "corp_code": corp_code.zfill(8),
+        "bgn_de": bgn_de,
+        "page_count": 30,
+    }
+    resp = requests.get(url, params=params, timeout=30)
+    resp.raise_for_status()
+    data = resp.json()
+    if data.get("status") != "000":
+        return []
+
+    keywords = ("사업보고서", "반기보고서", "분기보고서", "잠정", "영업실적", "단일판매", "유상증자", "자기주식", "배당", "합병", "분할")
+    selected = []
+    for item in data.get("list", []):
+        rnm = (item.get("report_nm") or "").strip()
+        if not any(k in rnm for k in keywords):
+            continue
+        rcept_no = item.get("rcept_no", "")
+        rcept_dt = item.get("rcept_dt", "")
+        date_iso = f"{rcept_dt[:4]}-{rcept_dt[4:6]}-{rcept_dt[6:8]}" if len(rcept_dt) == 8 else ""
+        selected.append({
+            "key": f"DART_{rcept_no}",
+            "title": rnm,
+            "form": "DART_정기" if any(k in rnm for k in ("사업보고서", "반기보고서", "분기보고서")) else "DART_주요",
+            "date": date_iso,
+            "url": f"https://dart.fss.or.kr/dsaf001/main.do?rcpNo={rcept_no}",
+            "snippet": f"공시명: {rnm} / 공시일: {date_iso} / 비고: {item.get('rm', '')}",
+        })
+        if len(selected) >= limit:
+            break
+    return selected
+
+
+def fetch_recent_sec_filings(cik: str, limit: int = 3) -> list[dict]:
+    cik10 = cik.zfill(10)
+    url = f"https://data.sec.gov/submissions/CIK{cik10}.json"
+    resp = requests.get(url, headers=SEC_HEADERS, timeout=30)
+    resp.raise_for_status()
+    recent = resp.json().get("filings", {}).get("recent", {})
+
+    forms = recent.get("form", [])
+    dates = recent.get("filingDate", [])
+    accs = recent.get("accessionNumber", [])
+    docs = recent.get("primaryDocument", [])
+    descs = recent.get("primaryDocDescription", [])
+
+    selected = []
+    cik_int = str(int(cik10))
+    for form, fdate, acc, doc, desc in zip(forms, dates, accs, docs, descs):
+        if form not in ("10-K", "10-Q", "8-K", "20-F", "6-K"):
+            continue
+        acc_clean = acc.replace("-", "")
+        doc_url = f"https://www.sec.gov/Archives/edgar/data/{cik_int}/{acc_clean}/{doc}"
+        snippet = f"Form: {form} / Date: {fdate} / Description: {desc}"
+        try:
+            r_doc = requests.get(doc_url, headers=SEC_HEADERS, timeout=20)
+            if r_doc.status_code == 200:
+                raw_txt = re.sub(r"<[^>]+>", " ", r_doc.text[:35000])
+                raw_txt = re.sub(r"\s+", " ", raw_txt).strip()
+                if raw_txt:
+                    snippet = raw_txt[:4000]
+        except Exception:
+            pass
+
+        selected.append({
+            "key": f"SEC_{acc}",
+            "title": f"{form} ({fdate}) {desc or ''}".strip(),
+            "form": form,
+            "date": fdate,
+            "url": doc_url,
+            "snippet": snippet,
+        })
+        time.sleep(0.15)
+        if len(selected) >= limit:
+            break
+    return selected
+
+
+def summarize_filing_with_gemini(company: str, filing: dict, latest_fin: dict | None) -> dict:
+    if not GEMINI_API_KEY:
+        return {
+            "sentiment": "Neutral",
+            "summary": "GEMINI_API_KEY 미설정으로 자동 요약 생략",
+            "key_risk": "",
+        }
+
+    fin_ctx = ""
+    if latest_fin:
+        fin_ctx = (
+            f"최근 결산({latest_fin['year']}): "
+            f"OPM={latest_fin.get('opm')}, ROE={latest_fin.get('roe')}, "
+            f"RevYoY={latest_fin.get('rev_yoy')}, OPYoY={latest_fin.get('op_yoy')}"
+        )
+
+    prompt = (
+        f"너는 기관 주식 리서치 애널리스트다. 아래 공시 정보를 한국어로 간결하고 객관적으로 요약하라.\n"
+        f"기업명: {company}\n"
+        f"공시유형: {filing['form']} | 날짜: {filing['date']} | 제목: {filing['title']}\n"
+        f"재무 맥락: {fin_ctx}\n"
+        f"원문 발췌:\n{filing['snippet']}\n\n"
+        f"반드시 아래 JSON 스키마만 출력하라:\n"
+        f'{{"sentiment": "Positive|Neutral|Negative", "summary": "핵심 내용 2~3문장(최대 350자)", "key_risk": "체크할 리스크 또는 확인 포인트 1~2문장(최대 250자)"}}'
+    )
+
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
+    )
+    body = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "temperature": 0.2,
+            "responseMimeType": "application/json",
+        },
+    }
+    resp = requests.post(url, json=body, timeout=40)
+    resp.raise_for_status()
+    txt = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+    parsed = json.loads(txt)
+    sentiment = parsed.get("sentiment", "Neutral")
+    if sentiment not in ("Positive", "Neutral", "Negative"):
+        sentiment = "Neutral"
+    return {
+        "sentiment": sentiment,
+        "summary": str(parsed.get("summary", ""))[:1800],
+        "key_risk": str(parsed.get("key_risk", ""))[:1800],
+    }
+
+
+def write_docs_index(chart_entries: list[tuple[str, str]]) -> None:
+    items = "\n".join(
+        f'<li><a href="charts/{fname}">{label}</a></li>'
+        for label, fname in sorted(chart_entries)
+    )
+    html = f"""<!doctype html>
+<html lang="ko">
+<head><meta charset="utf-8"><title>Equity Valuation Bands</title>
+<style>body{{background:#191919;color:#e5e5e5;font-family:sans-serif;padding:32px;}}a{{color:#60a5fa;}}</style>
+</head>
+<body>
+<h2>5Y PER / PBR Valuation Band Charts</h2>
+<ul>{items}</ul>
+</body></html>"""
+    (DOCS_DIR / "index.html").write_text(html, encoding="utf-8")
 
 
 def main() -> None:
-    db_id = clean_notion_id(COMPANIES_DB_ID)
-    pages = query_all_companies(db_id)
+    comp_db_id = clean_notion_id(COMPANIES_DB_ID)
+    fin_db_id = clean_notion_id(FINANCIALS_DB_ID)
+    fil_db_id = clean_notion_id(FILINGS_DB_ID)
+    pages_base_url = get_pages_base_url()
+
+    # 1. 누락 속성 자동 생성
+    ensure_db_properties(
+        comp_db_id,
+        {
+            "PBR": {"number": {"format": "number"}},
+            "ROE": {"number": {"format": "percent"}},
+            "Rev_YoY": {"number": {"format": "percent"}},
+            "OP_YoY": {"number": {"format": "percent"}},
+            "Debt_Ratio": {"number": {"format": "percent"}},
+            "Chart_URL": {"url": {}},
+        },
+    )
+
+    fin_props_meta = ensure_db_properties(
+        fin_db_id,
+        {
+            "Ticker": {"rich_text": {}},
+            "Year": {"number": {"format": "number"}},
+            "Currency": {"select": {"options": [{"name": "KRW"}, {"name": "USD"}]}},
+            "Revenue_B": {"number": {"format": "number"}},
+            "OpIncome_B": {"number": {"format": "number"}},
+            "NetIncome_B": {"number": {"format": "number"}},
+            "Equity_B": {"number": {"format": "number"}},
+            "OPM": {"number": {"format": "percent"}},
+            "ROE": {"number": {"format": "percent"}},
+            "Debt_Ratio": {"number": {"format": "percent"}},
+            "Rev_YoY": {"number": {"format": "percent"}},
+            "OP_YoY": {"number": {"format": "percent"}},
+            "EPS": {"number": {"format": "number"}},
+            "BPS": {"number": {"format": "number"}},
+        },
+    )
+    fin_title_col = find_prop_by_type(fin_props_meta, "title")
+    fin_rel_col = find_prop_by_type(fin_props_meta, "relation", comp_db_id)
+
+    fil_props_meta = ensure_db_properties(
+        fil_db_id,
+        {
+            "Filing_Key": {"rich_text": {}},
+            "Filing_Date": {"date": {}},
+            "Market": {"select": {"options": [{"name": "KR"}, {"name": "US"}]}},
+            "Form_Type": {"select": {}},
+            "Sentiment": {
+                "select": {
+                    "options": [
+                        {"name": "Positive", "color": "green"},
+                        {"name": "Neutral", "color": "gray"},
+                        {"name": "Negative", "color": "red"},
+                    ]
+                }
+            },
+            "AI_Summary": {"rich_text": {}},
+            "Key_Risk": {"rich_text": {}},
+            "Source_URL": {"url": {}},
+        },
+    )
+    fil_title_col = find_prop_by_type(fil_props_meta, "title")
+    fil_rel_col = find_prop_by_type(fil_props_meta, "relation", comp_db_id)
+
+    # 2. 기존 데이터 로드 (중복 방지 / 업서트용)
+    companies = query_all_pages(comp_db_id)
+    existing_fin = {
+        get_text(p["properties"], fin_title_col): p["id"]
+        for p in query_all_pages(fin_db_id)
+        if get_text(p["properties"], fin_title_col)
+    }
+    existing_fil = {
+        get_text(p["properties"], "Filing_Key")
+        for p in query_all_pages(fil_db_id)
+        if get_text(p["properties"], "Filing_Key")
+    }
+
     usdkrw = get_usdkrw_rate()
     today_kst = datetime.now(KST).strftime("%Y-%m-%d")
+    dart_map = sec_map = None
+    chart_entries = []
 
-    dart_map: dict[str, str] | None = None
-    sec_map: dict[str, str] | None = None
+    print(f"Sync start | Companies={len(companies)} | USD/KRW={usdkrw:.2f}")
 
-    print(f"Found {len(pages)} rows | USD/KRW={usdkrw:.2f}")
-
-    for page in pages:
+    for page in companies:
         page_id = page["id"]
         props = page["properties"]
         name = get_text(props, "Company")
@@ -307,11 +852,10 @@ def main() -> None:
         exchange = get_text(props, "Exchange").upper()
         ticker = get_text(props, "Ticker")
         filing_id = get_text(props, "Filing_ID")
-        currency = get_text(props, "Currency").upper()
+        currency = get_text(props, "Currency").upper() or ("KRW" if market == "KR" else "USD")
         sync_status = get_text(props, "Sync_Status")
 
         if sync_status == "Manual" or not ticker or market not in ("KR", "US"):
-            print(f"[SKIP] {name or page_id} (status={sync_status}, market={market}, ticker={ticker})")
             continue
 
         try:
@@ -320,59 +864,156 @@ def main() -> None:
                     if dart_map is None:
                         dart_map = load_dart_corp_map()
                     filing_id = dart_map.get(ticker.zfill(6), "")
-                elif market == "US":
+                else:
                     if sec_map is None:
                         sec_map = load_sec_cik_map()
                     filing_id = sec_map.get(ticker.upper(), "")
 
             yf_symbol = to_yf_symbol(market, exchange, ticker)
-            price, mcap_local, yf_pe, yf_opm = fetch_market_data(yf_symbol)
+            mkt = fetch_market_and_history(yf_symbol)
+            price = mkt["price"]
+            mcap_local = mkt["market_cap"]
             if price is None:
-                raise RuntimeError(f"Price not found for {yf_symbol}")
+                raise RuntimeError(f"Price unavailable for {yf_symbol}")
 
-            rev = op_inc = net_inc = None
+            # 3. 최근 5개년 재무제표 수집 및 DB_Financials_5Y 업서트
+            raw_hist = []
             if filing_id:
                 if market == "KR":
-                    rev, op_inc, net_inc = fetch_dart_financials(filing_id)
-                elif market == "US":
-                    rev, op_inc, net_inc = fetch_sec_financials(filing_id)
-                    time.sleep(0.2)
+                    raw_hist = fetch_dart_annual_history(filing_id, max_years=6)
+                else:
+                    raw_hist = fetch_sec_annual_history(filing_id, max_years=6)
+                    time.sleep(0.15)
 
-            opm = (op_inc / rev) if (rev and op_inc is not None and rev > 0) else yf_opm
-            if mcap_local and net_inc and net_inc > 0:
-                per = sanitize_per(mcap_local / net_inc)
+            annual_5y = enrich_annual_records(raw_hist, mkt["shares"])
+            latest = annual_5y[-1] if annual_5y else None
+
+            for r in annual_5y:
+                rec_key = f"{ticker}_{r['year']}"
+                fin_payload = {
+                    fin_title_col: {"title": [{"text": {"content": rec_key}}]},
+                    "Ticker": rt(ticker),
+                    "Year": {"number": r["year"]},
+                    "Currency": {"select": {"name": currency}},
+                    "Revenue_B": {"number": round(r["revenue"] / 1e9, 2) if r["revenue"] is not None else None},
+                    "OpIncome_B": {"number": round(r["op_income"] / 1e9, 2) if r["op_income"] is not None else None},
+                    "NetIncome_B": {"number": round(r["net_income"] / 1e9, 2) if r["net_income"] is not None else None},
+                    "Equity_B": {"number": round(r["equity"] / 1e9, 2) if r["equity"] is not None else None},
+                    "OPM": {"number": r["opm"]},
+                    "ROE": {"number": r["roe"]},
+                    "Debt_Ratio": {"number": r["debt_ratio"]},
+                    "Rev_YoY": {"number": r["rev_yoy"]},
+                    "OP_YoY": {"number": r["op_yoy"]},
+                    "EPS": {"number": round(r["eps"], 2) if r["eps"] is not None else None},
+                    "BPS": {"number": round(r["bps"], 2) if r["bps"] is not None else None},
+                }
+                if fin_rel_col:
+                    fin_payload[fin_rel_col] = {"relation": [{"id": page_id}]}
+
+                if rec_key in existing_fin:
+                    notion_request(
+                        "PATCH",
+                        f"https://api.notion.com/v1/pages/{existing_fin[rec_key]}",
+                        {"properties": fin_payload},
+                    )
+                else:
+                    created = notion_request(
+                        "POST",
+                        "https://api.notion.com/v1/pages",
+                        {"parent": {"database_id": fin_db_id}, "properties": fin_payload},
+                    )
+                    existing_fin[rec_key] = created["id"]
+                time.sleep(0.35)
+
+            # 4. 5Y PER/PBR 밴드 차트 생성 및 기업 페이지 자동 임베드
+            chart_fname = build_band_chart(name, market, ticker, currency, mkt["hist"], annual_5y)
+            chart_url = f"{pages_base_url}/charts/{chart_fname}" if (chart_fname and pages_base_url) else None
+            if chart_fname:
+                chart_entries.append((f"{name} ({market}:{ticker})", chart_fname))
+            if chart_url:
+                ensure_chart_embed_on_page(page_id, chart_url)
+
+            # 5. 신규 공시 Gemini AI 요약 (이미 기록된 공시는 건너뜀)
+            if filing_id:
+                filings = (
+                    fetch_recent_dart_filings(filing_id, limit=3)
+                    if market == "KR"
+                    else fetch_recent_sec_filings(filing_id, limit=3)
+                )
+                for f in filings:
+                    if f["key"] in existing_fil:
+                        continue
+                    ai = summarize_filing_with_gemini(name, f, latest)
+                    fil_payload = {
+                        fil_title_col: {"title": [{"text": {"content": f"[{ticker}] {f['title']}"[:180]}}]},
+                        "Filing_Key": rt(f["key"]),
+                        "Market": {"select": {"name": market}},
+                        "Form_Type": {"select": {"name": f["form"]}},
+                        "Sentiment": {"select": {"name": ai["sentiment"]}},
+                        "AI_Summary": rt(ai["summary"]),
+                        "Key_Risk": rt(ai["key_risk"]),
+                        "Source_URL": {"url": f["url"]},
+                    }
+                    if f["date"]:
+                        fil_payload["Filing_Date"] = {"date": {"start": f["date"]}}
+                    if fil_rel_col:
+                        fil_payload[fil_rel_col] = {"relation": [{"id": page_id}]}
+
+                    notion_request(
+                        "POST",
+                        "https://api.notion.com/v1/pages",
+                        {"parent": {"database_id": fil_db_id}, "properties": fil_payload},
+                    )
+                    existing_fil.add(f["key"])
+                    time.sleep(0.5)
+
+            # 6. DB_Companies_Master 최신 지표 업데이트
+            opm = latest["opm"] if (latest and latest["opm"] is not None) else mkt["yf_opm"]
+            roe = latest["roe"] if (latest and latest["roe"] is not None) else mkt["yf_roe"]
+            rev_yoy = latest["rev_yoy"] if latest else None
+            op_yoy = latest["op_yoy"] if latest else None
+            debt_ratio = latest["debt_ratio"] if latest else None
+
+            if mcap_local and latest and latest["net_income"] and latest["net_income"] > 0:
+                per = sanitize_ratio(mcap_local / latest["net_income"], 500.0)
             else:
-                per = sanitize_per(yf_pe)
+                per = sanitize_ratio(mkt["yf_pe"], 500.0)
+
+            if mcap_local and latest and latest["equity"] and latest["equity"] > 0:
+                pbr = sanitize_ratio(mcap_local / latest["equity"], 200.0)
+            else:
+                pbr = sanitize_ratio(mkt["yf_pb"], 200.0)
 
             mcap_usd_b = None
             if mcap_local is not None:
-                is_krw = (currency == "KRW") or (not currency and market == "KR")
-                mcap_usd_b = round((mcap_local / usdkrw if is_krw else mcap_local) / 1e9, 2)
+                mcap_usd_b = round((mcap_local / usdkrw if currency == "KRW" else mcap_local) / 1e9, 2)
 
-            price_val = round(price, 0) if (currency == "KRW" or market == "KR") else round(price, 2)
-            opm_val = round(opm, 4) if opm is not None else None
+            price_val = round(price, 0) if currency == "KRW" else round(price, 2)
 
-            update_props = {
+            comp_update = {
                 "Price": {"number": price_val},
                 "Market_Cap_USD_B": {"number": mcap_usd_b},
                 "PER": {"number": per},
-                "OPM": {"number": opm_val},
+                "PBR": {"number": pbr},
+                "OPM": {"number": round(opm, 4) if opm is not None else None},
+                "ROE": {"number": round(roe, 4) if roe is not None else None},
+                "Rev_YoY": {"number": rev_yoy},
+                "OP_YoY": {"number": op_yoy},
+                "Debt_Ratio": {"number": debt_ratio},
                 "Last_Updated": {"date": {"start": today_kst}},
                 "Sync_Status": {"select": {"name": "OK"}},
             }
             if filing_id:
-                update_props["Filing_ID"] = {
-                    "rich_text": [{"text": {"content": filing_id}}]
-                }
+                comp_update["Filing_ID"] = rt(filing_id)
+            if chart_url:
+                comp_update["Chart_URL"] = {"url": chart_url}
 
             notion_request(
                 "PATCH",
                 f"https://api.notion.com/v1/pages/{page_id}",
-                {"properties": update_props},
+                {"properties": comp_update},
             )
-            print(
-                f"[OK] {name} ({yf_symbol}) | Price={price_val} | MCap($B)={mcap_usd_b} | PER={per} | OPM={opm_val}"
-            )
+            print(f"[OK] {name} | 5Y={len(annual_5y)} | PER={per} | PBR={pbr} | ROE={roe} | Chart={chart_fname}")
             time.sleep(0.35)
 
         except Exception as e:
@@ -390,6 +1031,9 @@ def main() -> None:
                 )
             except Exception as inner_e:
                 print(f"[ERROR-UPDATE-FAIL] {name}: {inner_e}")
+
+    write_docs_index(chart_entries)
+    print(f"Sync done | Charts generated={len(chart_entries)}")
 
 
 if __name__ == "__main__":
