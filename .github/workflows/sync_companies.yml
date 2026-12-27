@@ -2,9 +2,12 @@ name: Sync Companies to Notion
 
 on:
   schedule:
-    # 화~토 07:00 KST (미국 정규장 마감 직후, UTC 22:00 월~금)
+    # 화~토 07:00 KST (UTC 22:00 월~금)
     - cron: "0 22 * * 1-5"
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   sync:
@@ -26,6 +29,16 @@ jobs:
           NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
           NOTION_COMPANIES_DB_ID: ${{ secrets.NOTION_COMPANIES_DB_ID }}
           NOTION_GICS_DB_ID: ${{ secrets.NOTION_GICS_DB_ID }}
+          NOTION_FINANCIALS_DB_ID: ${{ secrets.NOTION_FINANCIALS_DB_ID }}
+          NOTION_FILINGS_DB_ID: ${{ secrets.NOTION_FILINGS_DB_ID }}
           DART_API_KEY: ${{ secrets.DART_API_KEY }}
           SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: python sync_companies.py
+
+      - name: Commit and push band charts
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add docs/
+          git diff --staged --quiet || (git commit -m "chore: update 5Y valuation band charts" && git push)
