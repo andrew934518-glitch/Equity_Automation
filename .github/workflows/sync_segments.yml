@@ -1,0 +1,49 @@
+name: Auto-Build Segment Charts to Notion
+
+on:
+  workflow_dispatch:
+    inputs:
+      ticker:
+        description: "특정 티커만 실행 (예: 005930 또는 NVDA / 비우면 Stage 전체)"
+        required: false
+        default: ""
+      stage:
+        description: "티커 미입력 시 대상 Stage"
+        required: false
+        default: "Research"
+
+permissions:
+  contents: write
+
+jobs:
+  build-segments:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run segment extractor & Notion builder
+        env:
+          NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
+          NOTION_COMPANIES_DB_ID: ${{ secrets.NOTION_COMPANIES_DB_ID }}
+          NOTION_FINANCIALS_DB_ID: ${{ secrets.NOTION_FINANCIALS_DB_ID }}
+          DART_API_KEY: ${{ secrets.DART_API_KEY }}
+          SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          python sync_segments.py --ticker "${{ github.event.inputs.ticker }}" --stage "${{ github.event.inputs.stage }}"
+
+      - name: Commit and push segment charts
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add docs/segments/
+          git diff --staged --quiet || (git commit -m "chore: update interactive segment charts" && git push)
