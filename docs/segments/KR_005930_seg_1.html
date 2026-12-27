@@ -1,5 +1,5 @@
 <!doctype html>
-<!-- ver:20261227211208 -->
+<!-- ver:20261227212934 -->
 <html lang="ko">
 <head>
 <meta charset="utf-8">
@@ -53,16 +53,33 @@
 <div class="page">
   <div class="card parent-card">
   <div class="hdr">
-    <div class="title-wrap"><span class="title">DS 부문 (억원)</span></div>
-    <div class="tabs"><button class="tab-btn active" data-card="0" data-tab="0" onclick="renderCardPlot(0,0)">Rev</button><button class="tab-btn" data-card="0" data-tab="1" onclick="renderCardPlot(0,1)">비중</button><button class="tab-btn" data-card="0" data-tab="2" onclick="renderCardPlot(0,2)">OP</button></div>
+    <div class="title-wrap"><span class="title">DS 부문 (조원)</span></div>
+    <div class="tabs"><button class="tab-btn active" data-card="0" data-tab="0" onclick="renderCardPlot(0,0)">Rev</button><button class="tab-btn" data-card="0" data-tab="1" onclick="renderCardPlot(0,1)">비중</button><button class="tab-btn" data-card="0" data-tab="2" onclick="renderCardPlot(0,2)">OP</button><button class="tab-btn" data-card="0" data-tab="3" onclick="renderCardPlot(0,3)">OPM</button></div>
   </div>
   <div class="plot" id="plot-0"></div>
 </div>
-  
+  <div class="sub-wrap">
+  <div class="sub-hdr">└ 하위 세부 사업부문</div>
+  <div class="sub-grid" style="grid-template-columns: repeat(2, minmax(0, 1fr));">
+    <div class="card child-card">
+  <div class="hdr">
+    <div class="title-wrap"><span class="title">메모리 (조원)</span></div>
+    <div class="tabs"><button class="tab-btn active" data-card="1" data-tab="0" onclick="renderCardPlot(1,0)">Rev</button><button class="tab-btn" data-card="1" data-tab="1" onclick="renderCardPlot(1,1)">비중</button></div>
+  </div>
+  <div class="plot" id="plot-1"></div>
+</div><div class="card child-card">
+  <div class="hdr">
+    <div class="title-wrap"><span class="title">디스플레이 패널 (조원)</span></div>
+    <div class="tabs"><button class="tab-btn active" data-card="2" data-tab="0" onclick="renderCardPlot(2,0)">Rev</button><button class="tab-btn" data-card="2" data-tab="1" onclick="renderCardPlot(2,1)">비중</button></div>
+  </div>
+  <div class="plot" id="plot-2"></div>
+</div>
+  </div>
+</div>
 </div>
 <script>
-const PERIODS = ["2022", "2023", "2024", "2025", "2026.3Q누적"];
-const CARDS = [{"title": "DS 부문 (억원)", "tabs": [{"label": "Rev", "values": [null, 665944.7, 1110660.0, 1301281.6, 3563358.1], "unit": "억원", "color": "#81b29a"}, {"label": "비중", "values": [null, 25.7, 36.9, 39.0, 71.2], "unit": "%", "color": "#94a3b8"}, {"label": "OP", "values": [null, -148794.6, 150944.9, 248580.8, 2493957.7], "unit": "억원", "color": "#f2cc8f"}]}];
+const PERIODS = ["2020", "2021", "2022", "2023", "2024", "2025", "2026.3Q누적"];
+const CARDS = [{"title": "DS 부문 (조원)", "tabs": [{"label": "Rev", "values": [7.03, 9.42, 9.85, 6.66, 11.11, 13.01, 35.24], "unit": "조원", "color": "#81b29a"}, {"label": "비중", "values": [29.7, 33.7, 32.6, 25.7, 36.9, 39.0, 81.2], "unit": "%", "color": "#94a3b8"}, {"label": "OP", "values": [1.88, 2.92, 2.38, -1.49, 1.51, 2.49, 24.62], "unit": "조원", "color": "#f2cc8f"}, {"label": "OPM", "values": [26.7, 31.0, 24.2, -22.3, 13.6, 19.1, 69.9], "unit": "%", "color": "#81b29a"}]}, {"title": "메모리 (조원)", "tabs": [{"label": "Rev", "values": [5.55, 7.26, 6.85, 4.41, 8.45, 10.41, 33.63], "unit": "조원", "color": "#60a5fa"}, {"label": "비중", "values": [23.5, 26.0, 22.7, 17.0, 28.1, 31.2, 77.5], "unit": "%", "color": "#94a3b8"}]}, {"title": "디스플레이 패널 (조원)", "tabs": [{"label": "Rev", "values": [3.06, 3.17, 3.44, 3.1, 2.92, 2.98, 2.22], "unit": "조원", "color": "#c084fc"}, {"label": "비중", "values": [12.9, 11.3, 11.4, 12.0, 9.7, 8.9, 5.1], "unit": "%", "color": "#94a3b8"}]}];
 const X_IDX = PERIODS.map((_, i) => i);
 
 function hexToRgba(hex, alpha) {
@@ -76,10 +93,15 @@ function hexToRgba(hex, alpha) {
 function fmtVal(v, unit) {
   if (v === null || v === undefined) return "";
   const absV = Math.abs(v);
-  const s = absV >= 1000
-    ? v.toLocaleString('en-US', { maximumFractionDigits: 0 })
-    : v.toLocaleString('en-US', { maximumFractionDigits: 1 });
-  return unit === "%" ? s + "%" : s;
+  if (unit === "%") {
+    return v.toLocaleString('en-US', { maximumFractionDigits: 1 }) + "%";
+  }
+  if (unit === "조원" || unit === "$B") {
+    const digits = absV >= 10 ? 1 : 2;
+    return v.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+  }
+  const digits = absV >= 1000 ? 0 : 1;
+  return v.toLocaleString('en-US', { maximumFractionDigits: digits });
 }
 
 function renderCardPlot(cardIdx, tabIdx) {
@@ -94,7 +116,8 @@ function renderCardPlot(cardIdx, tabIdx) {
   const maxV = valid.length ? Math.max(...valid) : 10;
   const span = Math.max(Math.abs(maxV - minV), 1);
   const yMin = minV < 0 ? minV - span * 0.22 : 0;
-  const yMax = maxV + span * 0.26;
+  const yMax = maxV + span * 0.28;
+  const hoverFmt = (t.unit === '조원' || t.unit === '$B') ? ',.2f' : ',.1f';
 
   const trace = {
     x: X_IDX,
@@ -103,35 +126,37 @@ function renderCardPlot(cardIdx, tabIdx) {
     mode: 'lines+markers+text',
     text: texts,
     textposition: 'top center',
-    textfont: { size: 11, color: '#e5e7eb' },
+    textfont: { size: 10.5, color: '#e5e7eb' },
     cliponaxis: false,
     fill: 'tozeroy',
     fillcolor: hexToRgba(t.color, 0.13),
     line: { color: t.color, width: 2.2, shape: 'linear' },
     marker: { size: 5.5, color: t.color, line: { color: '#1d1d1d', width: 1.5 } },
     customdata: PERIODS,
-    hovertemplate: '%{customdata}<br><b>' + t.label + '</b>: %{y:,.1f} ' + t.unit + '<extra></extra>'
+    hovertemplate: '%{customdata}<br><b>' + t.label + '</b>: %{y:' + hoverFmt + '} ' + t.unit + '<extra></extra>'
   };
 
   const layout = {
     paper_bgcolor: 'rgba(0,0,0,0)',
     plot_bgcolor: 'rgba(0,0,0,0)',
-    margin: { l: 46, r: 26, t: 18, b: 26 },
+    margin: { l: 48, r: 28, t: 18, b: 26 },
     xaxis: {
       tickmode: 'array',
       tickvals: X_IDX,
       ticktext: PERIODS,
-      range: [-0.42, Math.max(PERIODS.length - 0.58, 0.58)],
+      range: [-0.45, Math.max(PERIODS.length - 0.55, 0.55)],
       showgrid: false, zeroline: false,
-      tickfont: { size: 10.5, color: '#9ca3af' },
+      tickfont: { size: 10, color: '#9ca3af' },
       linecolor: 'rgba(156,163,175,0.2)'
     },
     yaxis: {
       range: [yMin, yMax],
+      exponentformat: 'none',
+      separatethousands: true,
       showgrid: true, gridcolor: 'rgba(156,163,175,0.11)',
       zeroline: true, zerolinecolor: 'rgba(156,163,175,0.26)',
       tickfont: { size: 10, color: '#9ca3af' },
-      ticksuffix: t.unit === '%' ? '%' : ''
+      ticksuffix: t.unit === '%' ? '%' : (t.unit === '조원' ? '조' : '')
     },
     showlegend: false
   };
