@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: #191919; color: #e5e7eb; overflow: hidden;
+    font-family: Inter, -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Malgun Gothic', sans-serif;
+  }
+  .wrap { display: flex; flex-direction: column; height: 100vh; padding: 10px 14px 6px 14px; }
+  .hdr { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; gap: 8px; }
+  .title { font-size: 14px; font-weight: 700; color: #f3f4f6; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tabs { display: flex; gap: 6px; flex-shrink: 0; }
+  .tab-btn {
+    background: #262626; color: #9ca3af; border: 1px solid #374151;
+    border-radius: 6px; padding: 3px 10px; font-size: 11px; font-weight: 600; cursor: pointer;
+  }
+  .tab-btn:hover { color: #f3f4f6; border-color: #6b7280; }
+  .tab-btn.active { background: #334155; color: #f8fafc; border-color: #60a5fa; }
+  #chart { flex: 1; width: 100%; min-height: 0; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hdr">
+    <div class="title">DX 부문 (억원)</div>
+    <div class="tabs"><button class="tab-btn active" onclick="switchTab(0)">Rev</button><button class="tab-btn" onclick="switchTab(1)">비중</button><button class="tab-btn" onclick="switchTab(2)">OP</button></div>
+  </div>
+  <div id="chart"></div>
+</div>
+<script>
+const PERIODS = ["2021", "2022", "2023", "2024", "2025"];
+const TABS = [{"label": "Rev", "values": [1796531.0, 1866418.0, 1748877.0, 1879673.0, 1879673.0], "unit": "억원", "color": "#e07a5f"}, {"label": "비중", "values": [64.3, 61.8, 67.5, 62.5, 56.3], "unit": "%", "color": "#94a3b8"}, {"label": "OP", "values": [null, null, null, 124398.97, 128526.5], "unit": "억원", "color": "#f2cc8f"}];
+
+function fmtVal(v, unit) {
+  if (v === null || v === undefined) return "";
+  const s = Math.abs(v) >= 1000 ? v.toLocaleString('en-US', {maximumFractionDigits: 1}) : String(v);
+  return unit === "%" ? s + "%" : s;
+}
+
+function switchTab(idx) {
+  document.querySelectorAll(".tab-btn").forEach((b, i) => b.classList.toggle("active", i === idx));
+  const t = TABS[idx];
+  const texts = t.values.map(v => fmtVal(v, t.unit));
+  const trace = {
+    x: PERIODS,
+    y: t.values,
+    type: 'scatter',
+    mode: 'lines+markers+text',
+    text: texts,
+    textposition: 'top center',
+    textfont: { size: 11, color: '#e5e7eb' },
+    line: { color: t.color, width: 2.2, shape: 'linear' },
+    marker: { size: 6, color: t.color, line: { color: '#191919', width: 1.5 } },
+    hovertemplate: '%{x}<br><b>' + t.label + '</b>: %{y:,.2f} ' + t.unit + '<extra></extra>'
+  };
+  const valid = t.values.filter(v => v !== null && v !== undefined);
+  const yMin = valid.length ? Math.min(0, ...valid) * 1.12 : 0;
+  const yMax = valid.length ? Math.max(...valid) * 1.22 : 10;
+  const layout = {
+    paper_bgcolor: '#191919',
+    plot_bgcolor: '#191919',
+    margin: { l: 42, r: 18, t: 16, b: 34 },
+    xaxis: {
+      showgrid: false, zeroline: false,
+      tickfont: { size: 11, color: '#9ca3af' },
+      linecolor: 'rgba(156,163,175,0.2)'
+    },
+    yaxis: {
+      range: [yMin, yMax === yMin ? yMax + 1 : yMax],
+      showgrid: true, gridcolor: 'rgba(156,163,175,0.12)',
+      zeroline: true, zerolinecolor: 'rgba(156,163,175,0.28)',
+      tickfont: { size: 10, color: '#9ca3af' },
+      ticksuffix: t.unit === '%' ? '%' : ''
+    },
+    showlegend: false
+  };
+  Plotly.react('chart', [trace], layout, { displayModeBar: false, responsive: true });
+}
+switchTab(0);
+</script>
+</body>
+</html>
