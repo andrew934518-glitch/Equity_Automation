@@ -265,7 +265,10 @@ def collect_kr_filing_context(corp_code: str) -> tuple[str, str]:
     if not selected:
         raise RuntimeError(f"No DART periodic/IPO filings found for {corp_code}")
 
-    keywords = ["부문별 정보", "영업부문", "부문별 매출", "주요 제품 및 서비스", "매출 및 수주상황", "사업의 개요"]
+    keywords = [
+        "부문별 정보", "영업부문", "부문별 매출", "주요 제품 및 서비스",
+        "매출 및 수주상황", "연결손익계산서", "사업의 개요",
+    ]
     parts, labels = [], []
     for item in selected[:2]:
         rno, rnm, rdt = item["rcept_no"], item["report_nm"], item["rcept_dt"]
@@ -374,32 +377,43 @@ def extract_segments_with_gemini(
 
 [추출 규칙]
 1. 기간(periods)은 공시 원문에 부문별 수치가 실제로 기재된 최근 3~5개 기간(예: ["2023", "2024", "2025", "2026.3Q누적"])으로 구성하라.
-2. **절대 추정하거나 직전 연도 숫자를 복사하지 말라.** 공시에 없는 기간의 부문 수치는 반드시 null로 표기하라.
-3. 대분류 사업부(segments)는 공시 기준 2~4개로 정리하고, 핵심 사업부에 하위 세부 매출 분류가 공시되어 있으면 sub_segments(최대 2개)에 넣어 계층화하라.
-4. 각 사업부별 bullets는 2~3개 한국어 핵심 문장으로 작성하라(수익인식·과금 방식, 핵심 제품/고객사, 마진/진입장벽, 성장 드라이버).
-5. 비중(%)이나 OPM(%)은 계산하지 말고 공시 원문의 매출(revenue)과 영업이익(op, 미공시 시 null 배열) 숫자만 정확히 추출하라.
+2. 전사(total)의 매출과 영업이익(op) 모두 최신 분기/반기 누적 기간까지 공시 원문에서 빠짐없이 찾아 채워라.
+3. **절대 추정하거나 직전 연도 숫자를 복사하지 말라.** 공시에 없는 기간의 부문 수치는 반드시 null로 표기하라.
+4. 대분류 사업부(segments)는 공시 기준 2~4개로 정리하라.
+5. **하위 사업부(sub_segments) 종속 규칙:**
+   - 해당 대분류 아래에 **서로 다른 세부 제품/매출 분류가 2~3개 공시되어 있을 때만** `sub_segments`에 넣어라.
+   - 대분류 매출과 사실상 동일한 단일 항목(예: SDC 아래 '디스플레이 패널' 1개만 있는 경우)은 중복이므로 반드시 `sub_segments: []`로 비워라.
+   - 대분류 내에서 주요 세부 항목 1개만 공시되어 있고 나머지 차액이 명확한 '기타/비메모리' 등이라면 공시 근거가 있을 때만 2개로 구성하라.
+6. 각 대분류·세부 사업부의 bullets는 2~3개 한국어 핵심 문장으로 작성하라(수익인식·과금 방식, 핵심 제품/고객사, 마진/진입장벽, 성장 드라이버).
+7. 비중(%)이나 OPM(%)은 계산하지 말고 공시 원문의 매출(revenue)과 영업이익(op, 미공시 시 null 배열) 숫자만 정확히 추출하라.
 
 [반드시 출력할 JSON 스키마]
 {{
   "unit": "{unit_target}",
   "business_summary": "1. 동사의 사업구조는 ... 로 구성된다.",
-  "periods": ["2023", "2024", "2025"],
+  "periods": ["2023", "2024", "2025", "2026.3Q누적"],
   "total": {{
-    "revenue": [100.0, 120.0, 150.0],
-    "op": [10.0, 15.0, 22.0]
+    "revenue": [100.0, 120.0, 150.0, 130.0],
+    "op": [10.0, 15.0, 22.0, 19.0]
   }},
   "segments": [
     {{
       "name": "대분류 사업부명",
-      "revenue": [60.0, 75.0, 95.0],
-      "op": [null, null, null],
+      "revenue": [60.0, 75.0, 95.0, 80.0],
+      "op": [null, null, null, null],
       "bullets": ["핵심 특성 1", "핵심 특성 2"],
       "sub_segments": [
         {{
-          "name": "세부 항목명 (없으면 빈 배열 [])",
-          "revenue": [40.0, 50.0, 65.0],
-          "op": [null, null, null],
-          "bullets": ["세부 설명 1"]
+          "name": "세부 항목 1",
+          "revenue": [40.0, 50.0, 65.0, 55.0],
+          "op": [null, null, null, null],
+          "bullets": ["세부 설명 1", "세부 설명 2"]
+        }},
+        {{
+          "name": "세부 항목 2",
+          "revenue": [20.0, 25.0, 30.0, 25.0],
+          "op": [null, null, null, null],
+          "bullets": ["세부 설명 1", "세부 설명 2"]
         }}
       ]
     }}
@@ -453,9 +467,18 @@ def normalize_and_validate(data: dict) -> tuple[dict, str]:
     for seg in segs:
         seg["revenue"] = pad(seg.get("revenue"))
         seg["op"] = pad(seg.get("op"))
-        for sub in seg.get("sub_segments", []) or []:
+        subs = (seg.get("sub_segments") or [])[:3]
+        for sub in subs:
             sub["revenue"] = pad(sub.get("revenue"))
             sub["op"] = pad(sub.get("op"))
+
+        # 대분류와 거의 동일한 단일 하위 항목(예: SDC -> 디스플레이 패널) 자동 중복 제거
+        if len(subs) == 1:
+            sub_vals = [v for v in subs[0]["revenue"] if v is not None]
+            par_vals = [v for v in seg["revenue"] if v is not None]
+            if not sub_vals or (par_vals and abs(sub_vals[-1] - par_vals[-1]) / max(abs(par_vals[-1]), 1.0) < 0.12):
+                subs = []
+        seg["sub_segments"] = subs
 
     seg_sums = []
     for i in range(n):
@@ -472,7 +495,7 @@ def normalize_and_validate(data: dict) -> tuple[dict, str]:
             round((v / d) * 100.0, 1) if (v is not None and d and d > 0) else None
             for v, d in zip(seg["revenue"], denoms)
         ]
-        for sub in seg.get("sub_segments", []) or []:
+        for sub in seg.get("sub_segments") or []:
             sub["share"] = [
                 round((v / d) * 100.0, 1) if (v is not None and d and d > 0) else None
                 for v, d in zip(sub["revenue"], denoms)
@@ -490,39 +513,111 @@ def normalize_and_validate(data: dict) -> tuple[dict, str]:
 
 
 # ---------------------------------------------------------------------------
-# 3. 통합 다크모드 멀티-카드 차트 HTML 생성 (임베드 2개로 압축 + 라벨 잘림 방지)
+# 3. 제논 스타일 다크모드 계층형 차트 HTML 생성 (100vh 유동 맞춤, 스크롤바 0%)
 # ---------------------------------------------------------------------------
-def render_grid_dashboard_html(
-    cards: list[dict],
-    periods: list[str],
-    out_path: Path,
-    ts_ver: str,
-    chart_height: int = 235,
-) -> None:
-    """
-    cards: [{"title": "매출 (억원)", "subtitle": "", "tabs": [{"label": "Rev", "values": [...], "unit": "억원", "color": "#e07a5f"}]}]
-    """
-    cards_json = json.dumps(cards, ensure_ascii=False)
-    periods_json = json.dumps(periods, ensure_ascii=False)
+COMMON_CHART_JS = """
+function hexToRgba(hex, alpha) {
+  const h = (hex || '#60a5fa').replace('#', '');
+  const r = parseInt(h.substring(0, 2), 16) || 96;
+  const g = parseInt(h.substring(2, 4), 16) || 165;
+  const b = parseInt(h.substring(4, 6), 16) || 250;
+  return `rgba(${r},${g},${b},${alpha})`;
+}
 
-    card_divs = []
-    for idx, c in enumerate(cards):
-        safe_title = html_lib.escape(str(c["title"]))
-        sub = html_lib.escape(str(c.get("subtitle", "")))
-        sub_html = f'<span class="sub">{sub}</span>' if sub else ""
-        btns = "".join(
-            f'<button class="tab-btn{" active" if ti == 0 else ""}" data-card="{idx}" data-tab="{ti}" onclick="switchTab({idx},{ti})">{html_lib.escape(t["label"])}</button>'
-            for ti, t in enumerate(c["tabs"])
-        )
-        card_divs.append(
-            f"""<div class="card">
+function fmtVal(v, unit) {
+  if (v === null || v === undefined) return "";
+  const absV = Math.abs(v);
+  const s = absV >= 1000
+    ? v.toLocaleString('en-US', { maximumFractionDigits: 0 })
+    : v.toLocaleString('en-US', { maximumFractionDigits: 1 });
+  return unit === "%" ? s + "%" : s;
+}
+
+function renderCardPlot(cardIdx, tabIdx) {
+  document.querySelectorAll('.tab-btn[data-card="' + cardIdx + '"]').forEach(btn => {
+    btn.classList.toggle('active', Number(btn.dataset.tab) === tabIdx);
+  });
+  const card = CARDS[cardIdx];
+  const t = card.tabs[tabIdx];
+  const texts = t.values.map(v => fmtVal(v, t.unit));
+  const valid = t.values.filter(v => v !== null && v !== undefined);
+  const minV = valid.length ? Math.min(0, ...valid) : 0;
+  const maxV = valid.length ? Math.max(...valid) : 10;
+  const span = Math.max(Math.abs(maxV - minV), 1);
+  const yMin = minV < 0 ? minV - span * 0.22 : 0;
+  const yMax = maxV + span * 0.26;
+
+  const trace = {
+    x: X_IDX,
+    y: t.values,
+    type: 'scatter',
+    mode: 'lines+markers+text',
+    text: texts,
+    textposition: 'top center',
+    textfont: { size: 11, color: '#e5e7eb' },
+    cliponaxis: false,
+    fill: 'tozeroy',
+    fillcolor: hexToRgba(t.color, 0.13),
+    line: { color: t.color, width: 2.2, shape: 'linear' },
+    marker: { size: 5.5, color: t.color, line: { color: '#1d1d1d', width: 1.5 } },
+    customdata: PERIODS,
+    hovertemplate: '%{customdata}<br><b>' + t.label + '</b>: %{y:,.1f} ' + t.unit + '<extra></extra>'
+  };
+
+  const layout = {
+    paper_bgcolor: 'rgba(0,0,0,0)',
+    plot_bgcolor: 'rgba(0,0,0,0)',
+    margin: { l: 46, r: 26, t: 18, b: 26 },
+    xaxis: {
+      tickmode: 'array',
+      tickvals: X_IDX,
+      ticktext: PERIODS,
+      range: [-0.42, Math.max(PERIODS.length - 0.58, 0.58)],
+      showgrid: false, zeroline: false,
+      tickfont: { size: 10.5, color: '#9ca3af' },
+      linecolor: 'rgba(156,163,175,0.2)'
+    },
+    yaxis: {
+      range: [yMin, yMax],
+      showgrid: true, gridcolor: 'rgba(156,163,175,0.11)',
+      zeroline: true, zerolinecolor: 'rgba(156,163,175,0.26)',
+      tickfont: { size: 10, color: '#9ca3af' },
+      ticksuffix: t.unit === '%' ? '%' : ''
+    },
+    showlegend: false
+  };
+  Plotly.react('plot-' + cardIdx, [trace], layout, { displayModeBar: false, responsive: true });
+}
+
+CARDS.forEach((_, i) => renderCardPlot(i, 0));
+window.addEventListener('resize', () => {
+  CARDS.forEach((_, i) => Plotly.Plots.resize('plot-' + i));
+});
+"""
+
+
+def card_markup(card_idx: int, card: dict, extra_cls: str = "") -> str:
+    safe_title = html_lib.escape(str(card["title"]))
+    sub = html_lib.escape(str(card.get("subtitle", "")))
+    sub_html = f'<span class="sub">{sub}</span>' if sub else ""
+    btns = "".join(
+        f'<button class="tab-btn{" active" if ti == 0 else ""}" data-card="{card_idx}" data-tab="{ti}" onclick="renderCardPlot({card_idx},{ti})">{html_lib.escape(t["label"])}</button>'
+        for ti, t in enumerate(card["tabs"])
+    )
+    return f"""<div class="card {extra_cls}">
   <div class="hdr">
     <div class="title-wrap"><span class="title">{safe_title}</span>{sub_html}</div>
     <div class="tabs">{btns}</div>
   </div>
-  <div class="plot" id="plot-{idx}"></div>
+  <div class="plot" id="plot-{card_idx}"></div>
 </div>"""
-        )
+
+
+def render_overview_html(cards: list[dict], periods: list[str], out_path: Path, ts_ver: str) -> None:
+    """전사 매출 | 전사 영업이익 2단 전용 HTML (스크롤 없음)"""
+    cards_json = json.dumps(cards, ensure_ascii=False)
+    periods_json = json.dumps(periods, ensure_ascii=False)
+    body_html = "".join(card_markup(i, c) for i, c in enumerate(cards))
 
     page_html = f"""<!doctype html>
 <!-- ver:{ts_ver} -->
@@ -534,38 +629,22 @@ def render_grid_dashboard_html(
 <style>
   * {{ box-sizing: border-box; }}
   html, body {{
-    margin: 0; padding: 0; width: 100%; min-height: 100%;
+    margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
     background: #191919; color: #e5e7eb;
     font-family: Inter, -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Malgun Gothic', sans-serif;
   }}
-  body {{ padding: 10px 12px; overflow-y: auto; }}
-  .grid {{
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 14px;
-    width: 100%;
-  }}
-  @media (max-width: 640px) {{
-    .grid {{ grid-template-columns: 1fr; }}
+  .row {{
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px; width: 100%; height: 100vh; padding: 8px 10px;
   }}
   .card {{
-    background: #1f1f1f;
-    border: 1px solid #2b2b2b;
-    border-radius: 10px;
-    padding: 12px 14px 8px 14px;
-    display: flex;
-    flex-direction: column;
+    background: #1e1e1e; border: 1px solid #2b2b2b; border-radius: 10px;
+    padding: 10px 12px 6px 12px; display: flex; flex-direction: column; min-height: 0;
   }}
-  .hdr {{
-    display: flex; align-items: center; justify-content: space-between;
-    gap: 8px; margin-bottom: 4px;
-  }}
+  .hdr {{ display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 2px; flex-shrink: 0; }}
   .title-wrap {{ display: flex; align-items: baseline; gap: 6px; min-width: 0; }}
-  .title {{
-    font-size: 13.5px; font-weight: 700; color: #f3f4f6;
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-  }}
-  .sub {{ font-size: 11px; color: #9ca3af; white-space: nowrap; }}
+  .title {{ font-size: 13.5px; font-weight: 700; color: #f3f4f6; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+  .sub {{ font-size: 11px; color: #9ca3af; }}
   .tabs {{ display: flex; gap: 5px; flex-shrink: 0; }}
   .tab-btn {{
     background: #262626; color: #9ca3af; border: 1px solid #374151;
@@ -573,84 +652,112 @@ def render_grid_dashboard_html(
   }}
   .tab-btn:hover {{ color: #f3f4f6; border-color: #6b7280; }}
   .tab-btn.active {{ background: #334155; color: #f8fafc; border-color: #60a5fa; }}
-  .plot {{ width: 100%; height: {chart_height}px; }}
+  .plot {{ flex: 1; width: 100%; min-height: 0; }}
 </style>
 </head>
 <body>
-<div class="grid">
-{''.join(card_divs)}
+<div class="row">{body_html}</div>
+<script>
+const PERIODS = {periods_json};
+const CARDS = {cards_json};
+const X_IDX = PERIODS.map((_, i) => i);
+{COMMON_CHART_JS}
+</script>
+</body>
+</html>"""
+    out_path.write_text(page_html, encoding="utf-8")
+
+
+def render_segment_hierarchy_html(
+    parent_card: dict,
+    child_cards: list[dict],
+    periods: list[str],
+    out_path: Path,
+    ts_ver: str,
+) -> None:
+    """
+    단일 사업부문 전용 HTML (스크롤 없음):
+    - 하위 사업부문 없음: 대분류 풀폭 차트 1개
+    - 하위 사업부문 있음: 상단 대분류 풀폭 차트 + 하단 종속 트리 라인 아래 2~3단 하위 사업부문 차트
+    """
+    all_cards = [parent_card] + child_cards
+    cards_json = json.dumps(all_cards, ensure_ascii=False)
+    periods_json = json.dumps(periods, ensure_ascii=False)
+
+    parent_html = card_markup(0, parent_card, "parent-card")
+    if child_cards:
+        cols = len(child_cards)
+        children_inner = "".join(card_markup(i + 1, c, "child-card") for i, c in enumerate(child_cards))
+        sub_html = f"""<div class="sub-wrap">
+  <div class="sub-hdr">└ 하위 세부 사업부문</div>
+  <div class="sub-grid" style="grid-template-columns: repeat({cols}, minmax(0, 1fr));">
+    {children_inner}
+  </div>
+</div>"""
+    else:
+        sub_html = ""
+
+    page_html = f"""<!doctype html>
+<!-- ver:{ts_ver} -->
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+<style>
+  * {{ box-sizing: border-box; }}
+  html, body {{
+    margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+    background: #191919; color: #e5e7eb;
+    font-family: Inter, -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Malgun Gothic', sans-serif;
+  }}
+  .page {{
+    display: flex; flex-direction: column; gap: 8px;
+    width: 100%; height: 100vh; padding: 8px 10px;
+  }}
+  .card {{
+    background: #1e1e1e; border: 1px solid #2b2b2b; border-radius: 10px;
+    padding: 9px 12px 5px 12px; display: flex; flex-direction: column; min-height: 0;
+  }}
+  .parent-card {{ flex: 1.05; }}
+  .sub-wrap {{
+    flex: 1; min-height: 0; display: flex; flex-direction: column;
+    margin-left: 12px; padding-left: 12px; border-left: 2px solid #3f3f46;
+  }}
+  .sub-hdr {{
+    font-size: 11px; font-weight: 600; color: #9ca3af;
+    margin-bottom: 5px; flex-shrink: 0; letter-spacing: 0.01em;
+  }}
+  .sub-grid {{
+    flex: 1; min-height: 0; display: grid; gap: 10px;
+  }}
+  .child-card {{
+    background: #1b1b1b; border-color: #27272a;
+  }}
+  .hdr {{ display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 2px; flex-shrink: 0; }}
+  .title-wrap {{ display: flex; align-items: baseline; gap: 6px; min-width: 0; }}
+  .title {{ font-size: 13px; font-weight: 700; color: #f3f4f6; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+  .sub {{ font-size: 10.5px; color: #9ca3af; white-space: nowrap; }}
+  .tabs {{ display: flex; gap: 5px; flex-shrink: 0; }}
+  .tab-btn {{
+    background: #262626; color: #9ca3af; border: 1px solid #374151;
+    border-radius: 6px; padding: 2px 8px; font-size: 10.5px; font-weight: 600; cursor: pointer;
+  }}
+  .tab-btn:hover {{ color: #f3f4f6; border-color: #6b7280; }}
+  .tab-btn.active {{ background: #334155; color: #f8fafc; border-color: #60a5fa; }}
+  .plot {{ flex: 1; width: 100%; min-height: 0; }}
+</style>
+</head>
+<body>
+<div class="page">
+  {parent_html}
+  {sub_html}
 </div>
 <script>
 const PERIODS = {periods_json};
 const CARDS = {cards_json};
 const X_IDX = PERIODS.map((_, i) => i);
-
-function fmtVal(v, unit) {{
-  if (v === null || v === undefined) return "";
-  const absV = Math.abs(v);
-  const s = absV >= 1000
-    ? v.toLocaleString('en-US', {{ maximumFractionDigits: 0 }})
-    : v.toLocaleString('en-US', {{ maximumFractionDigits: 1 }});
-  return unit === "%" ? s + "%" : s;
-}}
-
-function switchTab(cardIdx, tabIdx) {{
-  document.querySelectorAll('.tab-btn[data-card="' + cardIdx + '"]').forEach(btn => {{
-    btn.classList.toggle('active', Number(btn.dataset.tab) === tabIdx);
-  }});
-  const t = CARDS[cardIdx].tabs[tabIdx];
-  const texts = t.values.map(v => fmtVal(v, t.unit));
-  const valid = t.values.filter(v => v !== null && v !== undefined);
-  const minV = valid.length ? Math.min(0, ...valid) : 0;
-  const maxV = valid.length ? Math.max(...valid) : 10;
-  const span = Math.max(Math.abs(maxV - minV), 1);
-  const yMin = minV < 0 ? minV - span * 0.18 : 0;
-  const yMax = maxV + span * 0.24;
-
-  const trace = {{
-    x: X_IDX,
-    y: t.values,
-    type: 'scatter',
-    mode: 'lines+markers+text',
-    text: texts,
-    textposition: 'top center',
-    textfont: {{ size: 11, color: '#e5e7eb' }},
-    cliponaxis: false,
-    line: {{ color: t.color, width: 2.3, shape: 'linear' }},
-    marker: {{ size: 6, color: t.color, line: {{ color: '#1f1f1f', width: 1.5 }} }},
-    customdata: PERIODS,
-    hovertemplate: '%{{customdata}}<br><b>' + t.label + '</b>: %{{y:,.1f}} ' + t.unit + '<extra></extra>'
-  }};
-
-  const layout = {{
-    paper_bgcolor: '#1f1f1f',
-    plot_bgcolor: '#1f1f1f',
-    margin: {{ l: 48, r: 28, t: 22, b: 30 }},
-    xaxis: {{
-      tickmode: 'array',
-      tickvals: X_IDX,
-      ticktext: PERIODS,
-      range: [-0.45, Math.max(PERIODS.length - 0.55, 0.55)],
-      showgrid: false, zeroline: false,
-      tickfont: {{ size: 11, color: '#9ca3af' }},
-      linecolor: 'rgba(156,163,175,0.2)'
-    }},
-    yaxis: {{
-      range: [yMin, yMax],
-      showgrid: true, gridcolor: 'rgba(156,163,175,0.12)',
-      zeroline: true, zerolinecolor: 'rgba(156,163,175,0.28)',
-      tickfont: {{ size: 10, color: '#9ca3af' }},
-      ticksuffix: t.unit === '%' ? '%' : ''
-    }},
-    showlegend: false
-  }};
-  Plotly.react('plot-' + cardIdx, [trace], layout, {{ displayModeBar: false, responsive: true }});
-}}
-
-CARDS.forEach((_, i) => switchTab(i, 0));
-window.addEventListener('resize', () => {{
-  CARDS.forEach((_, i) => Plotly.Plots.resize('plot-' + i));
-}});
+{COMMON_CHART_JS}
 </script>
 </body>
 </html>"""
@@ -691,8 +798,25 @@ def b_bullet(text: str) -> dict:
     }
 
 
+def b_divider() -> dict:
+    return {"object": "block", "type": "divider", "divider": {}}
+
+
 def b_embed(url: str) -> dict:
     return {"object": "block", "type": "embed", "embed": {"url": url}}
+
+
+def b_columns(cols: list[list[dict]]) -> dict:
+    return {
+        "object": "block",
+        "type": "column_list",
+        "column_list": {
+            "children": [
+                {"object": "block", "type": "column", "column": {"children": c}}
+                for c in cols
+            ]
+        },
+    }
 
 
 def b_raw_table(periods: list[str], data: dict) -> dict:
@@ -792,17 +916,26 @@ def replace_auto_segment_section(
     )
 
 
-def wait_for_pages_live(url: str, ts_ver: str, timeout_sec: int = 120) -> None:
-    print(f"[WAIT] Checking GitHub Pages live: {url}")
+def wait_for_pages_live(urls: list[str], ts_ver: str, timeout_sec: int = 120) -> None:
+    check_urls = [u for u in urls if u]
+    if not check_urls:
+        return
+    print(f"[WAIT] Checking GitHub Pages live ({len(check_urls)} file(s))...")
     deadline = time.time() + timeout_sec
     while time.time() < deadline:
-        try:
-            r = requests.get(url, timeout=10, headers={"Cache-Control": "no-cache"})
-            if r.status_code == 200 and f"ver:{ts_ver}" in r.text:
-                print("[WAIT] GitHub Pages deployment confirmed (200 OK).")
-                return
-        except Exception:
-            pass
+        all_ok = True
+        for u in check_urls:
+            try:
+                r = requests.get(u, timeout=10, headers={"Cache-Control": "no-cache"})
+                if not (r.status_code == 200 and f"ver:{ts_ver}" in r.text):
+                    all_ok = False
+                    break
+            except Exception:
+                all_ok = False
+                break
+        if all_ok:
+            print("[WAIT] GitHub Pages deployment confirmed (200 OK for all charts).")
+            return
         time.sleep(5)
     print("[WARN] GitHub Pages wait timed out; proceeding with Notion update.")
 
@@ -816,7 +949,9 @@ def build_company_artifacts(
     ts_ver = datetime.now(KST).strftime("%Y%m%d%H%M%S")
     palette = ["#e07a5f", "#81b29a", "#f2cc8f", "#60a5fa", "#c084fc", "#f472b6"]
 
-    # 1) 전사 2단 통합 대시보드 (매출 | 영업이익·OPM) -> 임베드 1개
+    probe_urls: list[str] = []
+
+    # 1) 전사 2단 차트 HTML (매출 | 영업이익·OPM)
     op_tabs = [{"label": "OP", "values": data["total"]["op"], "unit": unit, "color": "#f2cc8f"}]
     if any(v is not None for v in data["total"]["opm"]):
         op_tabs.append({"label": "OPM", "values": data["total"]["opm"], "unit": "%", "color": "#81b29a"})
@@ -831,38 +966,10 @@ def build_company_artifacts(
             "tabs": op_tabs,
         },
     ]
-    overview_file = SEG_DIR / f"{prefix}_overview.html"
-    render_grid_dashboard_html(overview_cards, periods, overview_file, ts_ver, chart_height=245)
+    render_overview_html(overview_cards, periods, SEG_DIR / f"{prefix}_overview.html", ts_ver)
     overview_url = f"{pages_base}/segments/{prefix}_overview.html?v={ts_ver}"
+    probe_urls.append(overview_url)
 
-    # 2) 사업부 전체 통합 2×2 대시보드 (대분류 + 세부) -> 임베드 1개
-    seg_cards = []
-    for idx, seg in enumerate(data.get("segments", []) or []):
-        col = palette[idx % len(palette)]
-        tabs = [
-            {"label": "Rev", "values": seg["revenue"], "unit": unit, "color": col},
-            {"label": "비중", "values": seg["share"], "unit": "%", "color": "#94a3b8"},
-        ]
-        if any(v is not None for v in seg.get("op", [])):
-            tabs.append({"label": "OP", "values": seg["op"], "unit": unit, "color": "#f2cc8f"})
-        seg_cards.append({"title": f"{seg['name']} ({unit})", "tabs": tabs})
-
-        for j, sub in enumerate(seg.get("sub_segments") or []):
-            sub_tabs = [
-                {"label": "Rev", "values": sub["revenue"], "unit": unit, "color": palette[(idx + j + 2) % len(palette)]},
-                {"label": "비중", "values": sub["share"], "unit": "%", "color": "#94a3b8"},
-            ]
-            if any(v is not None for v in sub.get("op", [])):
-                sub_tabs.append({"label": "OP", "values": sub["op"], "unit": unit, "color": "#f2cc8f"})
-            seg_cards.append({"title": f"{sub['name']} ({unit})", "subtitle": seg["name"], "tabs": sub_tabs})
-
-    seg_url = ""
-    if seg_cards:
-        seg_file = SEG_DIR / f"{prefix}_segments.html"
-        render_grid_dashboard_html(seg_cards, periods, seg_file, ts_ver, chart_height=225)
-        seg_url = f"{pages_base}/segments/{prefix}_segments.html?v={ts_ver}"
-
-    # 3) 노션 본문 블록 (임베드 총 2개 + 네이티브 텍스트 해설)
     blocks: list[dict] = [
         b_para(f"⚙️ 사업구조 자동분석 {MARKER_START}", color="gray", italic=True),
         b_heading(2, "• 기업 개요"),
@@ -871,19 +978,56 @@ def build_company_artifacts(
         b_embed(overview_url),
     ]
 
-    if seg_url:
-        blocks.append(b_heading(3, "• 사업부별 매출 · 비중 · 영업이익"))
+    # 2) 사업부문 1, 2, 3... 각각 독립 섹션 + (대분류 상단 + 하위 종속 하단) 전용 HTML 임베드 1장
+    for idx, seg in enumerate(data.get("segments", []) or []):
+        col = palette[idx % len(palette)]
+        p_tabs = [
+            {"label": "Rev", "values": seg["revenue"], "unit": unit, "color": col},
+            {"label": "비중", "values": seg["share"], "unit": "%", "color": "#94a3b8"},
+        ]
+        if any(v is not None for v in seg.get("op", [])):
+            p_tabs.append({"label": "OP", "values": seg["op"], "unit": unit, "color": "#f2cc8f"})
+        parent_card = {"title": f"{seg['name']} ({unit})", "tabs": p_tabs}
+
+        child_cards = []
+        subs = seg.get("sub_segments") or []
+        for j, sub in enumerate(subs):
+            s_tabs = [
+                {"label": "Rev", "values": sub["revenue"], "unit": unit, "color": palette[(idx + j + 2) % len(palette)]},
+                {"label": "비중", "values": sub["share"], "unit": "%", "color": "#94a3b8"},
+            ]
+            if any(v is not None for v in sub.get("op", [])):
+                s_tabs.append({"label": "OP", "values": sub["op"], "unit": unit, "color": "#f2cc8f"})
+            child_cards.append({"title": f"{sub['name']} ({unit})", "tabs": s_tabs})
+
+        seg_fname = f"{prefix}_seg_{idx}.html"
+        render_segment_hierarchy_html(parent_card, child_cards, periods, SEG_DIR / seg_fname, ts_ver)
+        seg_url = f"{pages_base}/segments/{seg_fname}?v={ts_ver}"
+        probe_urls.append(seg_url)
+
+        blocks.append(b_divider())
+        blocks.append(b_heading(3, f"{idx + 1}. {seg['name']}"))
         blocks.append(b_embed(seg_url))
 
-    for seg in data.get("segments", []) or []:
-        blocks.append(b_para(f"▸ {seg['name']}", bold=True))
         for b_txt in (seg.get("bullets") or [])[:4]:
             blocks.append(b_bullet(b_txt))
-        for sub in seg.get("sub_segments") or []:
-            sub_desc = " / ".join((sub.get("bullets") or [])[:2])
-            if sub_desc:
-                blocks.append(b_bullet(f"[{sub['name']}] {sub_desc}"))
 
+        # 하위 사업부문 해설을 노션 2~3단 컬럼으로 바로 아래 배치 (직접 수정·하이라이트 가능)
+        if len(subs) >= 2:
+            sub_cols = []
+            for sub in subs:
+                cell = [b_para(f"└ {sub['name']}", bold=True)]
+                s_bullets = [b_bullet(t) for t in (sub.get("bullets") or [])[:3]]
+                cell.extend(s_bullets or [b_bullet("공시 세부 항목 참고")])
+                sub_cols.append(cell)
+            blocks.append(b_columns(sub_cols))
+        elif len(subs) == 1:
+            sub = subs[0]
+            blocks.append(b_para(f"└ {sub['name']}", bold=True))
+            for t in (sub.get("bullets") or [])[:3]:
+                blocks.append(b_bullet(t))
+
+    blocks.append(b_divider())
     toggle_title = f"📊 사업부별 원천 수치 표 ({val_status})"
     raw_table = b_raw_table(periods, data)
     note_str = f" | 메모: {data.get('notes', '')}" if data.get("notes") else ""
@@ -895,7 +1039,7 @@ def build_company_artifacts(
 
     return {
         "ts_ver": ts_ver,
-        "probe_url": seg_url or overview_url,
+        "probe_urls": probe_urls,
         "main_blocks": blocks,
         "toggle_title": toggle_title,
         "raw_table": raw_table,
@@ -911,7 +1055,6 @@ def main() -> None:
     parser.add_argument("--apply-manifest", default="", help="GitHub Pages 배포 확인 후 매니페스트를 노션에 반영")
     args = parser.parse_args()
 
-    # 2단계 모드: Push 후 GitHub Pages 배포 확인 → 노션 삽입
     if args.apply_manifest:
         mpath = Path(args.apply_manifest)
         if not mpath.exists():
@@ -921,7 +1064,8 @@ def main() -> None:
         if not items:
             print("[INFO] Manifest is empty.")
             return
-        wait_for_pages_live(items[-1]["probe_url"], items[-1]["ts_ver"], timeout_sec=120)
+        all_urls = [u for it in items for u in it.get("probe_urls", [])]
+        wait_for_pages_live(all_urls, items[-1]["ts_ver"], timeout_sec=120)
         for it in items:
             replace_auto_segment_section(
                 it["page_id"],
