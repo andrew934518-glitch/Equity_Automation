@@ -103,7 +103,10 @@ def get_num(props: dict, key: str) -> float | None:
 
 
 def resolve_gemini_model() -> str:
-    exclude = ("image", "tts", "audio", "live", "embedding", "aqa", "robotics", "veo", "imagen")
+    exclude = (
+        "image", "tts", "audio", "live", "embedding",
+        "aqa", "robotics", "computer-use", "veo", "imagen",
+    )
     url = f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}"
     resp = requests.get(url, timeout=20)
     if resp.status_code >= 400:
@@ -116,12 +119,47 @@ def resolve_gemini_model() -> str:
         and m.get("name", "").lower().startswith("models/gemini")
         and not any(ex in m.get("name", "").lower() for ex in exclude)
     ]
-    for pref in ("gemini-2.5-flash", "gemini-flash-latest", "gemini-2.5-pro", "gemini-2.0-flash"):
-        if pref in cands:
-            return pref
-    if not cands:
-        raise RuntimeError("No usable Gemini model found.")
-    return cands[0]
+
+    preferred = [
+        "gemini-3.5-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3-flash",
+        "gemini-3-flash-preview",
+        "gemini-flash-latest",
+        "gemini-3.5-pro",
+    ]
+
+    def sort_key(name: str):
+        low = name.lower()
+        nums = [int(x) for x in re.findall(r"\d+", low)[:2]]
+        ver = tuple(nums + [0] * (2 - len(nums)))
+        is_flash = 1 if "flash" in low else 0
+        is_stable = 0 if ("preview" in low or "exp" in low) else 1
+        return (ver, is_flash, is_stable, name)
+
+    ordered: list[str] = []
+    for p in preferred:
+        if p in cands and p not in ordered:
+            ordered.append(p)
+    for c in sorted(cands, key=sort_key, reverse=True):
+        if c not in ordered:
+            ordered.append(c)
+    if "gemini-3.5-flash-lite" not in ordered:
+        ordered.insert(0, "gemini-3.5-flash-lite")
+
+    # 404(종료 모델) 자동 스킵: 실제 응답하는 첫 모델 확정
+    probe_body = {
+        "contents": [{"parts": [{"text": "OK"}]}],
+        "generationConfig": {"maxOutputTokens": 16},
+    }
+    for m in ordered:
+        probe_url = f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent?key={GEMINI_API_KEY}"
+        r = requests.post(probe_url, json=probe_body, timeout=15)
+        if r.status_code == 200:
+            return m
+        print(f"[SKIP MODEL] {m} -> HTTP {r.status_code}")
+
+    raise RuntimeError(f"No callable Gemini model found among: {ordered[:10]}")
 
 
 # ---------------------------------------------------------------------------
