@@ -178,8 +178,43 @@ def resolve_gemini_models() -> list[str]:
     return final_list or ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-flash-latest"]
 
 
+def call_gemini_json(prompt: str, model_candidates: list[str], tag: str = "GEMINI", temperature: float = 0.1) -> dict:
+    body = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": temperature, "responseMimeType": "application/json"},
+    }
+    last_err = ""
+    for m in model_candidates:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent?key={GEMINI_API_KEY}"
+        for attempt in range(3):
+            try:
+                resp = requests.post(url, json=body, timeout=150)
+            except requests.exceptions.RequestException as e:
+                last_err = f"{m} network/timeout error: {e}"
+                print(f"  -> [{tag} RETRY] {last_err}")
+                time.sleep(6 * (attempt + 1))
+                continue
+
+            if resp.status_code == 200:
+                txt = resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+                txt = re.sub(r"^\x60{3}(?:json)?\s*|\s*\x60{3}$", "", txt, flags=re.IGNORECASE)
+                print(f"  -> [{tag} OK] via {m}")
+                return json.loads(txt)
+
+            last_err = f"{m} HTTP {resp.status_code}: {resp.text[:250]}"
+            if resp.status_code in (429, 500, 502, 503, 504):
+                wait_sec = 8 * (attempt + 1)
+                print(f"  -> [{tag} BUSY] {m} returned {resp.status_code}, retry in {wait_sec}s...")
+                time.sleep(wait_sec)
+                continue
+            print(f"  -> [{tag} FALLBACK] {m} returned {resp.status_code}, switching model...")
+            break
+
+    raise RuntimeError(f"All Gemini models failed ({tag}). Last error: {last_err}")
+
+
 # ---------------------------------------------------------------------------
-# 0. 네이버 증권 컨센서스 수집기 (KR 전용 — WiseReport 3개년 + 모바일 + PC 3중 폴백)
+# 0. 네이버 증권 컨센서스 수집기 (KR 전용 — WiseReport 3개년 + 모바일 + PC)
 # ---------------------------------------------------------------------------
 def parse_kor_num(raw) -> float | None:
     if raw is None:
@@ -228,19 +263,6 @@ def match_naver_metric_key(label: str) -> str | None:
 
 
 def fetch_naver_consensus(ticker: str) -> dict:
-    """
-    네이버 증권(WiseReport/FnGuide + 모바일 API + PC 메인)에서 연간 컨센서스(억원/원) 및 목표주가 수집.
-    반환 형태:
-    {
-      "source": "네이버 증권 컨센서스 (FnGuide)",
-      "target_price": float | None,
-      "recomm_mean": float | None,
-      "years": {
-        "2026": {"rev": 억원, "op": 억원, "opm": %, "ni": 억원, "eps": 원, "bps": 원, "per": 배, "pbr": 배},
-        ...
-      }
-    }
-    """
     code = ticker.strip().zfill(6)
     out: dict = {"source": "", "target_price": None, "recomm_mean": None, "years": {}}
     sources_used: list[str] = []
@@ -258,7 +280,6 @@ def fetch_naver_consensus(ticker: str) -> dict:
         if overwrite or yd.get(key) is None:
             yd[key] = val
 
-    # 1) WiseReport (네이버 종목분석 탭 — 3개년(FY1/FY2/FY3) 컨센서스 포함)
     try:
         c101_url = f"https://navercomp.wisereport.co.kr/v2/company/c1010001.aspx?cmp_cd={code}"
         r1 = requests.get(c101_url, headers={**BROWSER_HEADERS, "Referer": "https://finance.naver.com/"}, timeout=15)
@@ -326,7 +347,6 @@ def fetch_naver_consensus(ticker: str) -> dict:
     except Exception as e:
         print(f"  -> [NAVER WiseReport WARN] {code}: {e}")
 
-    # 2) 모바일 네이버 API (목표주가 + 연간 컨센서스 보강)
     try:
         r_int = requests.get(
             f"https://m.stock.naver.com/api/stock/{code}/integration",
@@ -379,7 +399,6 @@ def fetch_naver_consensus(ticker: str) -> dict:
     except Exception as e:
         print(f"  -> [NAVER Annual API WARN] {code}: {e}")
 
-    # 3) PC 네이버 메인 페이지 폴백 (목표주가 + cop_analysis 표)
     if out["target_price"] is None or not out["years"]:
         try:
             r_pc = requests.get(
@@ -409,7 +428,7 @@ def fetch_naver_consensus(ticker: str) -> dict:
                                     if re.search(r"20\d{2}\.\d{2}", x)
                                 ]
                                 if len(found) >= 4:
-                                    yr_cols = found[:4]  # 앞 4개 = 최근 연간 실적
+                                    yr_cols = found[:4]
                                     break
                             for tr_b in re.findall(r"(?is)<tr[^>]*>(.*?)</tr>", tb_m.group(1)):
                                 label_m = re.search(r"(?is)<th[^>]*>(.*?)</th>", tr_b)
@@ -439,7 +458,7 @@ def fetch_naver_consensus(ticker: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# 1. 공시 원문 추출 (2020년~최신 커버 + 목차 자동 스킵 + 당기/전기 표 통째 발췌)
+# 1. 공시 원문 추출 (수치 발췌용 + 매출/OP 동인 심층 발췌용 동시 생성)
 # ---------------------------------------------------------------------------
 def html_to_structured_text(raw_html: str) -> str:
     txt = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", raw_html)
@@ -507,6 +526,45 @@ def slice_relevant_windows(
     return "\n".join(chunks)[:max_total]
 
 
+def slice_driver_windows(
+    full_text: str,
+    keywords: list[str],
+    window: int = 11000,
+    max_total: int = 68000,
+) -> str:
+    """매출·영업이익 동인 분석용 심층 발췌 (목차 구간 자동 스킵 + 산문/표 모두 보존)."""
+    chunks: list[str] = []
+    seen_ranges: list[tuple[int, int]] = []
+    lower_txt = full_text.lower()
+    doc_len = len(full_text)
+    toc_cutoff = int(doc_len * 0.035) if doc_len > 60000 else 0
+
+    for kw in keywords:
+        start_search = 0
+        hits = 0
+        while hits < 2:
+            idx = lower_txt.find(kw.lower(), start_search)
+            if idx == -1:
+                break
+            start_search = idx + len(kw)
+            s = max(0, idx - 500)
+            e = min(doc_len, idx + window)
+            if any(not (e <= rs or s >= re_) for rs, re_ in seen_ranges):
+                continue
+            snippet = full_text[s:e]
+            if idx < toc_cutoff and not has_numeric_table(snippet) and snippet.count(".") < 6:
+                continue
+            seen_ranges.append((s, e))
+            chunks.append(f"\n--- [동인 발췌: {kw}] ---\n{snippet}")
+            hits += 1
+            if sum(len(c) for c in chunks) >= max_total:
+                return "\n".join(chunks)[:max_total]
+
+    if not chunks:
+        return full_text[:max_total]
+    return "\n".join(chunks)[:max_total]
+
+
 def fetch_dart_document_text(rcept_no: str) -> str:
     url = "https://opendart.fss.or.kr/api/document.xml"
     resp = requests.get(url, params={"crtfc_key": DART_API_KEY, "rcept_no": rcept_no}, timeout=90)
@@ -534,7 +592,8 @@ def parse_dart_fiscal_year(report_nm: str, rcept_dt: str) -> int:
     return int(rcept_dt[:4]) - 1 if len(rcept_dt) >= 4 else 0
 
 
-def collect_kr_filing_context(corp_code: str, start_year: int = 2020) -> tuple[str, str]:
+def collect_kr_filing_context(corp_code: str, start_year: int = 2020) -> tuple[str, str, str]:
+    """반환: (num_context, driver_context, source_label)"""
     bgn_de = f"{start_year}0101"
     url = "https://opendart.fss.or.kr/api/list.json"
     selected: list[tuple[dict, bool]] = []
@@ -601,8 +660,30 @@ def collect_kr_filing_context(corp_code: str, start_year: int = 2020) -> tuple[s
     ]
     prose_keywords = ["사업의 개요"]
 
-    parts, labels = [], []
-    for item, include_prose in selected[:5]:
+    driver_keywords = [
+        "이사의 경영진단",
+        "영업실적",
+        "주요 제품 등의 가격변동추이",
+        "가격변동추이",
+        "주요 제품 및 서비스",
+        "원재료 및 생산설비",
+        "주요 원재료",
+        "생산능력",
+        "생산실적",
+        "가동률",
+        "설비의 신설",
+        "향후 투자계획",
+        "투자계획",
+        "매출 및 수주상황",
+        "수주현황",
+        "주요 매출처",
+        "판매경로",
+        "연구개발활동",
+        "환위험",
+    ]
+
+    num_parts, drv_parts, labels = [], [], []
+    for item, is_recent in selected[:5]:
         rno, rnm, rdt = item["rcept_no"], item["report_nm"], item["rcept_dt"]
         labels.append(f"{rnm}({rdt})")
         print(f"  -> Downloading DART {rnm} ({rno})...")
@@ -610,18 +691,24 @@ def collect_kr_filing_context(corp_code: str, start_year: int = 2020) -> tuple[s
         sliced = slice_relevant_windows(
             txt,
             table_keywords=table_keywords,
-            prose_keywords=prose_keywords if include_prose else (),
+            prose_keywords=prose_keywords if is_recent else (),
             table_window=26000,
             prose_window=8000,
-            max_total=42000 if include_prose else 34000,
+            max_total=42000 if is_recent else 34000,
         )
-        parts.append(f"=== DART 공시: {rnm} ({rdt}) ===\n{sliced}")
+        num_parts.append(f"=== DART 공시: {rnm} ({rdt}) ===\n{sliced}")
+
+        if is_recent:
+            drv_cap = 70000 if "사업보고서" in rnm or "증권신고서" in rnm else 58000
+            drv_sliced = slice_driver_windows(txt, driver_keywords, window=10500, max_total=drv_cap)
+            drv_parts.append(f"=== DART 심층 공시: {rnm} ({rdt}) ===\n{drv_sliced}")
         time.sleep(0.2)
 
-    return "\n\n".join(parts)[:165000], ", ".join(labels)
+    return "\n\n".join(num_parts)[:165000], "\n\n".join(drv_parts)[:130000], ", ".join(labels)
 
 
-def collect_us_filing_context(cik: str, start_year: int = 2020) -> tuple[str, str]:
+def collect_us_filing_context(cik: str, start_year: int = 2020) -> tuple[str, str, str]:
+    """반환: (num_context, driver_context, source_label)"""
     cik10 = cik.zfill(10)
     cik_int = str(int(cik10))
     url = f"https://data.sec.gov/submissions/CIK{cik10}.json"
@@ -669,8 +756,28 @@ def collect_us_filing_context(cik: str, start_year: int = 2020) -> tuple[str, st
     ]
     prose_keywords = ["item 1. business"]
 
-    parts, labels = [], []
-    for (form, dt, acc, doc), include_prose in chosen[:4]:
+    driver_keywords = [
+        "results of operations",
+        "gross margin",
+        "gross profit",
+        "operating expenses",
+        "segment revenue",
+        "manufacturing",
+        "supply chain",
+        "purchase commitments",
+        "purchase obligations",
+        "supply agreements",
+        "concentration",
+        "major customers",
+        "remaining performance obligations",
+        "backlog",
+        "deferred revenue",
+        "capital expenditures",
+        "inventory",
+    ]
+
+    num_parts, drv_parts, labels = [], [], []
+    for (form, dt, acc, doc), is_recent in chosen[:4]:
         doc_url = f"https://www.sec.gov/Archives/edgar/data/{cik_int}/{acc.replace('-', '')}/{doc}"
         print(f"  -> Downloading SEC {form} ({dt})...")
         html = requests.get(doc_url, headers=SEC_HEADERS, timeout=45).text
@@ -678,16 +785,21 @@ def collect_us_filing_context(cik: str, start_year: int = 2020) -> tuple[str, st
         sliced = slice_relevant_windows(
             txt,
             table_keywords=table_keywords,
-            prose_keywords=prose_keywords if include_prose else (),
+            prose_keywords=prose_keywords if is_recent else (),
             table_window=26000,
             prose_window=8000,
-            max_total=42000 if include_prose else 34000,
+            max_total=42000 if is_recent else 34000,
         )
-        parts.append(f"=== SEC Filing: {form} ({dt}) ===\n{sliced}")
+        num_parts.append(f"=== SEC Filing: {form} ({dt}) ===\n{sliced}")
+
+        if is_recent:
+            drv_cap = 70000 if form in ("10-K", "20-F") else 58000
+            drv_sliced = slice_driver_windows(txt, driver_keywords, window=10500, max_total=drv_cap)
+            drv_parts.append(f"=== SEC Deep Filing: {form} ({dt}) ===\n{drv_sliced}")
         labels.append(f"{form}({dt})")
         time.sleep(0.2)
 
-    return "\n\n".join(parts)[:165000], ", ".join(labels)
+    return "\n\n".join(num_parts)[:165000], "\n\n".join(drv_parts)[:130000], ", ".join(labels)
 
 
 def fetch_company_financials_history(
@@ -729,7 +841,7 @@ def fetch_company_financials_history(
 
 
 # ---------------------------------------------------------------------------
-# 2. Gemini 구조화 추출 + 단위 10배 자동 보정 + 사업부 중복 종속 제거
+# 2-1. Step 1: Gemini 수치·계층 추출 + 단위 보정 + 중복 제거
 # ---------------------------------------------------------------------------
 def extract_segments_with_gemini(
     company: str,
@@ -766,7 +878,7 @@ def extract_segments_with_gemini(
    - 해당 대분류 **내부에 실제로 속하는** 세부 제품/매출 분류만 `sub_segments`에 넣어라.
    - **다른 대분류 사업부(예: SDC/디스플레이 패널을 DS 부문 하위에 넣는 것)를 중복 종속시키지 마라.**
    - 대분류와 매출이 사실상 동일한 단일 항목(예: SDC 아래 '디스플레이 패널' 1개)은 중복이므로 반드시 `sub_segments: []`로 비워라.
-7. 각 대분류·세부 사업부의 bullets는 2~3개 한국어 핵심 문장으로 작성하라(수익인식·과금 방식, 핵심 제품/고객사, 마진/진입장벽, 성장 드라이버).
+7. 각 세부 사업부의 bullets는 2개 한국어 팩트 문장으로 작성하라(구체적 제품명·고객·과금/판가 요인 포함, 추상적 미사여구 금지).
 8. 비중(%)이나 OPM(%)은 계산하지 말고 매출(revenue)과 영업이익(op, 미공시 시 null) 숫자만 정확히 추출하라.
 
 [반드시 출력할 JSON 스키마]
@@ -789,7 +901,7 @@ def extract_segments_with_gemini(
           "name": "세부 항목 1",
           "revenue": [30.0, 35.0, 40.0, 42.0, 50.0, 65.0, 55.0],
           "op": [null, null, null, null, null, null, null],
-          "bullets": ["세부 설명 1", "세부 설명 2"]
+          "bullets": ["세부 팩트 1", "세부 팩트 2"]
         }}
       ]
     }}
@@ -800,39 +912,135 @@ def extract_segments_with_gemini(
 [공시 원문 발췌]
 {filing_text}
 """
-    body = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
-    }
+    return call_gemini_json(prompt, model_candidates, tag="STEP1_NUM", temperature=0.1)
 
-    last_err = ""
-    for m in model_candidates:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent?key={GEMINI_API_KEY}"
-        for attempt in range(3):
-            try:
-                resp = requests.post(url, json=body, timeout=150)
-            except requests.exceptions.RequestException as e:
-                last_err = f"{m} network/timeout error: {e}"
-                print(f"  -> [RETRY] {last_err}")
-                time.sleep(6 * (attempt + 1))
-                continue
 
-            if resp.status_code == 200:
-                txt = resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
-                txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt, flags=re.IGNORECASE)
-                print(f"  -> [GEMINI OK] extracted via {m}")
-                return json.loads(txt)
+# ---------------------------------------------------------------------------
+# 2-2. Step 2: 사업부문별 매출·영업이익 핵심 동인(Driver) 심층 추출
+# ---------------------------------------------------------------------------
+def extract_segment_drivers_with_gemini(
+    company: str,
+    market: str,
+    bm_type: str,
+    norm_data: dict,
+    driver_text: str,
+    model_candidates: list[str],
+) -> dict:
+    periods = norm_data["periods"]
+    unit = norm_data.get("unit", "")
+    seg_snapshot = []
+    for seg in norm_data.get("segments", []) or []:
+        seg_snapshot.append({
+            "name": seg["name"],
+            "sub_segments": [s["name"] for s in (seg.get("sub_segments") or [])],
+            "latest_periods": periods[-3:],
+            "revenue": seg["revenue"][-3:],
+            "op": seg["op"][-3:],
+            "opm_pct": seg["opm"][-3:],
+            "share_pct": seg["share"][-3:],
+        })
 
-            last_err = f"{m} HTTP {resp.status_code}: {resp.text[:250]}"
-            if resp.status_code in (429, 500, 502, 503, 504):
-                wait_sec = 8 * (attempt + 1)
-                print(f"  -> [BUSY] {m} returned {resp.status_code}, retry in {wait_sec}s...")
-                time.sleep(wait_sec)
-                continue
-            print(f"  -> [FALLBACK] {m} returned {resp.status_code}, switching model...")
-            break
+    seg_list_str = json.dumps(seg_snapshot, ensure_ascii=False)
+    bm_hint = bm_type or "미지정 (공시 내용 기반 자동 판별)"
 
-    raise RuntimeError(f"All Gemini models failed. Last error: {last_err}")
+    prompt = f"""너는 탑티어 기관 바이사이드 주식 애널리스트다.
+아래 공시 심층 발췌문(최신 사업보고서/10-K 및 최신 분기보고서/10-Q)을 분석하여, '{company}'의 **각 사업부문별로 매출(Top-line)과 영업이익·마진(OP/OPM)에 실제로 영향을 주는 핵심 동인(Drivers)**을 정밀 정리하라.
+
+[기업 및 사업부 현황]
+- 기업명: {company} ({market}) | BM_Type: {bm_hint} | 실적 단위: {unit}
+- 분석 대상 사업부 목록 (아래 `name`을 정확히 그대로 사용할 것):
+{seg_list_str}
+
+[작성 원칙 — 엄격 준수]
+1. **추상적 미사여구 전면 금지:** "높은 진입장벽", "기술 경쟁력 강화", "안정적 수익 창출", "글로벌 선도", "시장 수요 대응" 같은 빈 문장을 절대 쓰지 마라.
+2. **숫자·고유명사·인과관계 강제:** 공시 원문에 등장하는 구체적 수치(판가 변동률, 점유율 %, 가동률 %, 생산능력, 원재료 가격 변동, CAPEX 투자액·기집행액·완공/가동 시점, 구매약정 총액, 고객 집중도 %, 수주잔고/RPO, 환율 민감도 등)와 구체적 명칭(제품·세대명, 공장·거점명, 주요 매입처/파운드리/고객사)을 근거로 **"무엇이 변하면 매출/OPM이 어떻게 움직이는지"** 인과관계로 써라.
+3. **사업부 성격에 맞는 맞춤형 동인 추출:**
+   - 제조·반도체·장치 부문: 판가(ASP)·출하(Q)·제품믹스, 생산거점(공장명)·생산능력·평균가동률(%), 원재료·매입처·가격변동, 진행 중인 CAPEX(총액·집행·가동시점), 고정비·감가상각 레버리지.
+   - 완제품·세트 부문: 플래그십/프리미엄 믹스·ASP, 주요 부품(AP·메모리·패널 등) 원가 변동 및 매입처, 유통채널·판매전략, 마케팅/판관비 부담.
+   - 팹리스·SW·플랫폼·수주 부문: 제품 세대교체·단가(P), 외주/파운드리 구매약정(Purchase Commitments)·공급 병목, 고객 집중도(10%+ 고객), 수주잔고/RPO·매출인식 속도, GPM 변동 원인(MD&A), R&D 고정비 레버리지.
+4. **환각 절대 금지:** 공시 원문에 없는 숫자·공장명·고객사·일정은 절대 지어내지 마라. 공시에 특정 항목이 없으면 언급하지 말고, 공시에 실제로 존재하는 동인에 집중하라.
+5. 각 사업부문마다 아래 필드를 빠짐없이 채워라:
+   - `rev_headline`: 해당 사업부 **매출을 가장 크게 좌우하는 핵심 동인 1줄 요약** (구체적 팩트/수치 포함)
+   - `op_headline`: 해당 사업부 **영업이익·OPM을 가장 크게 좌우하는 핵심 동인 1줄 요약** (원가·고정비·레버리지·믹스 포함)
+   - `watch_kpi`: 애널리스트가 향후 분기·연간 이익 추정 시 **반드시 추적해야 할 핵심 선행지표/일정 1줄**
+   - `revenue_drivers`: 매출 변동 요인 상세 불릿 **2~4개** (P×Q, 가격변동추이, 제품믹스, 점유율, 수요처, 수주잔고/RPO, Capa·증설 등)
+   - `margin_drivers`: 영업이익·마진 변동 요인 상세 불릿 **2~4개** (원재료·매입처·단가변동, 가동률·고정비 레버리지, 외주/구매약정, R&D·판관비, MD&A에 기재된 최근 이익 증감 원인, 환율·재고 등)
+   - `capex_supply_risks`: 진행 중인 설비투자(CAPEX 금액·완공/가동일), 생산거점/공급망 병목, 고객/매입처 집중도 등 **1~3개** (공시에 근거가 전혀 없으면 빈 배열 `[]`)
+   - `sub_segments`: 해당 사업부에 하위 세부 항목(`sub_segments`)이 있다면, 각 하위 항목별 핵심 매출·마진 동인 불릿 2개씩 (없으면 `[]`)
+
+[반드시 출력할 JSON 스키마]
+{{
+  "segments": [
+    {{
+      "name": "사업부명 (위 목록과 정확히 일치)",
+      "rev_headline": "구체적 팩트 기반 매출 핵심 동인 1줄",
+      "op_headline": "구체적 팩트 기반 영업이익·마진 핵심 동인 1줄",
+      "watch_kpi": "핵심 선행 체크포인트 1줄",
+      "revenue_drivers": [
+        "매출 요인 1 (수치/제품/가격/점유율/수주 등)",
+        "매출 요인 2"
+      ],
+      "margin_drivers": [
+        "마진/원가 요인 1 (원재료/매입처/가동률/고정비/MD&A 증감원인 등)",
+        "마진/원가 요인 2"
+      ],
+      "capex_supply_risks": [
+        "생산거점·CAPEX(투자액/기간/완공)·구매약정·고객집중도 등 팩트 1"
+      ],
+      "sub_segments": [
+        {{
+          "name": "세부 항목명",
+          "bullets": ["구체적 동인 팩트 1", "구체적 동인 팩트 2"]
+        }}
+      ]
+    }}
+  ]
+}}
+
+[공시 심층 원문 발췌]
+{driver_text}
+"""
+    return call_gemini_json(prompt, model_candidates, tag="STEP2_DRV", temperature=0.15)
+
+
+def merge_driver_insights(norm_data: dict, drv_json: dict) -> None:
+    drv_segs = drv_json.get("segments") or []
+    if not drv_segs:
+        return
+
+    def norm_key(s: str) -> str:
+        return re.sub(r"[\s\(\)\[\]\-_·]+", "", str(s or "")).lower()
+
+    by_exact = {s.get("name", "").strip(): s for s in drv_segs if s.get("name")}
+    by_norm = {norm_key(s.get("name", "")): s for s in drv_segs if s.get("name")}
+
+    for idx, seg in enumerate(norm_data.get("segments", []) or []):
+        sname = seg.get("name", "").strip()
+        matched = by_exact.get(sname) or by_norm.get(norm_key(sname))
+        if matched is None and idx < len(drv_segs):
+            matched = drv_segs[idx]
+        if not matched:
+            continue
+
+        seg["drivers"] = {
+            "rev_headline": str(matched.get("rev_headline") or "").strip(),
+            "op_headline": str(matched.get("op_headline") or "").strip(),
+            "watch_kpi": str(matched.get("watch_kpi") or "").strip(),
+            "revenue_drivers": [str(x).strip() for x in (matched.get("revenue_drivers") or []) if str(x).strip()][:5],
+            "margin_drivers": [str(x).strip() for x in (matched.get("margin_drivers") or []) if str(x).strip()][:5],
+            "capex_supply_risks": [str(x).strip() for x in (matched.get("capex_supply_risks") or []) if str(x).strip()][:4],
+        }
+
+        drv_subs = matched.get("sub_segments") or []
+        sub_by_norm = {norm_key(ds.get("name", "")): ds for ds in drv_subs if ds.get("name")}
+        for s_idx, sub in enumerate(seg.get("sub_segments") or []):
+            ds = sub_by_norm.get(norm_key(sub.get("name", "")))
+            if ds is None and s_idx < len(drv_subs):
+                ds = drv_subs[s_idx]
+            if ds and ds.get("bullets"):
+                clean_b = [str(x).strip() for x in ds["bullets"] if str(x).strip()][:3]
+                if clean_b:
+                    sub["bullets"] = clean_b
 
 
 def rescale_all_money(data: dict, factor: float) -> None:
@@ -1340,9 +1548,8 @@ def build_forecast_payload(
     est_yr_nums = [str(base_yr + 1), str(base_yr + 2), str(base_yr + 3)]
     est_years = [f"{y}E" for y in est_yr_nums]
 
-    # 네이버 컨센서스(KR) + DB_Companies_Master 폴백 통합
     naver_cons = naver_cons or {"source": "", "target_price": None, "recomm_mean": None, "years": {}}
-    naver_money_div = 10000.0 if unit == "조원" else 1.0  # 네이버 원천: 억원
+    naver_money_div = 10000.0 if unit == "조원" else 1.0
 
     cons_rev: list[float | None] = [None, None, None]
     cons_op: list[float | None] = [None, None, None]
@@ -1371,7 +1578,6 @@ def build_forecast_payload(
         if yd.get("pbr") is not None:
             cons_pbr[idx_y] = round(yd["pbr"], 2)
 
-    # 네이버에 비어 있는 항목은 DB_Companies_Master 컨센서스로 폴백
     if cons_eps[0] is None and prop_cons_eps1 is not None:
         cons_eps[0] = round(float(prop_cons_eps1), 2)
     if cons_eps[1] is None and prop_cons_eps2 is not None:
@@ -1390,7 +1596,6 @@ def build_forecast_payload(
         "DB_Companies_Master 컨센서스 (yfinance 폴백)" if (cons_eps[0] or cons_tp) else "컨센서스 미제공 종목"
     )
 
-    # 커스텀 모드 초기값: 기준연도(base_yr) 기준 안정적 기본 가정 (이상치 음수 OPM 방지)
     interim_idx = None
     interim_frac = None
     if base_idx < len(periods) - 1:
@@ -1431,7 +1636,6 @@ def build_forecast_payload(
             if (interim_idx is not None and seg.get("opm") and seg["opm"][interim_idx] is not None)
             else None
         )
-        # 기준연도 흑자 사업부가 3Q 추출 잡음으로 갑작스런 음수 OPM이 된 경우 기준연도 OPM 우선 사용
         if int_seg_opm is not None and not (base_seg_opm is not None and base_seg_opm > 2.0 and int_seg_opm < -2.0):
             opm_cur = int_seg_opm
         elif base_seg_opm is not None:
@@ -1700,7 +1904,6 @@ FORECAST_HTML_TEMPLATE = """<!doctype html>
     </div>
   </div>
 
-  <!-- 컨센서스 모드 전용 표 -->
   <div class="tbl-wrap" id="panel-consensus">
     <div class="tbl-note">
       <span id="cons-src-badge">출처: 네이버 증권 컨센서스</span>
@@ -1712,7 +1915,6 @@ FORECAST_HTML_TEMPLATE = """<!doctype html>
     </table>
   </div>
 
-  <!-- 커스텀 모드 전용 컨트롤 + 사업부 입력표 -->
   <div class="ctrl-bar hidden" id="panel-custom-ctrl">
     <div class="ctrl-item">
       <label>평가방식</label>
@@ -1850,7 +2052,6 @@ function renderStaticHeadersAndTables() {
   document.getElementById("opt-fy2").textContent = `FY2 (${y2})`;
   document.getElementById("cons-src-badge").innerHTML = `출처: <b class="mint">${CONS.source}</b>` + (CONS.recomm_mean ? ` · 투자의견 ${CONS.recomm_mean.toFixed(2)}/5.0` : "");
 
-  // 1) 컨센서스 전용 표
   const baseRev = CFG.hist_rev[CFG.hist_rev.length - 1];
   const baseOp = CFG.hist_op[CFG.hist_op.length - 1];
   const baseOpm = CFG.hist_opm[CFG.hist_opm.length - 1];
@@ -1889,7 +2090,6 @@ function renderStaticHeadersAndTables() {
     </tr>
   `).join("");
 
-  // 2) 커스텀 전용 표
   document.getElementById("cust-tbl-head").innerHTML = `
     <th>사업부문</th>
     <th>${CFG.base_yr}A 매출</th>
@@ -2071,7 +2271,6 @@ function updateUI() {
   const [y1, y2] = CFG.est_years;
   const histLastRev = CFG.hist_rev[CFG.hist_rev.length - 1];
 
-  // 커스텀 표 셀 업데이트
   c.segProj.forEach((sp, si) => {
     document.getElementById(`c-r0-${si}`).textContent = fmtMoney(sp.revs[0]);
     document.getElementById(`c-o0-${si}`).textContent = fmtMoney(sp.ops[0]);
@@ -2089,7 +2288,6 @@ function updateUI() {
   document.getElementById("tot-r1").textContent = fmtMoney(c.estRev[1]);
   document.getElementById("tot-o1").textContent = fmtMoney(c.estOp[1]);
 
-  // 모드별 KPI 4칸 업데이트
   if (STATE.activeMode === 'consensus') {
     const consUp = (CONS.tp && CFG.price > 0) ? ((CONS.tp - CFG.price) / CFG.price) * 100.0 : null;
     const consTpPer = (CONS.tp && CONS.eps[0] > 0) ? CONS.tp / CONS.eps[0] : null;
@@ -2158,7 +2356,6 @@ function renderCharts() {
   const xEst = [nHist - 1, ...CFG.est_years.map((_, i) => nHist + i)];
   const xAll = allLabels.map((_, i) => i);
 
-  // 1) 매출 차트
   const yRevHist = CFG.hist_rev;
   const yRevCons = [yRevHist[nHist - 1], ...CONS.rev];
   const yRevCust = [yRevHist[nHist - 1], ...c.estRev];
@@ -2220,7 +2417,6 @@ function renderCharts() {
     showlegend: false
   }, { displayModeBar: false, responsive: true });
 
-  // 2) 수익성 & EPS 차트
   let yH, yCons, yCust, unitSfx = '', fmtFn = fmtMoney, colH = '#f2cc8f';
   if (rightTab === 0) {
     yH = CFG.hist_op; yCons = [yH[nHist - 1], ...CONS.op]; yCust = [yH[nHist - 1], ...c.estOp];
@@ -2370,7 +2566,7 @@ def render_forecast_html(payload: dict, out_path: Path, ts_ver: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 4. 노션 블록 조립 & 배포 확인 후 삽입
+# 4. 노션 블록 조립 (핵심 3줄 동인 요약 + 펼침형 동인 상세 토글 포함)
 # ---------------------------------------------------------------------------
 def b_heading(level: int, text: str) -> dict:
     key = f"heading_{level}"
@@ -2400,6 +2596,31 @@ def b_bullet(text: str) -> dict:
         "object": "block",
         "type": "bulleted_list_item",
         "bulleted_list_item": {"rich_text": [{"type": "text", "text": {"content": str(text or "")[:1800]}}]},
+    }
+
+
+def b_labeled_bullet(label: str, text: str) -> dict:
+    return {
+        "object": "block",
+        "type": "bulleted_list_item",
+        "bulleted_list_item": {
+            "rich_text": [
+                {"type": "text", "text": {"content": f"{label} "}, "annotations": {"bold": True}},
+                {"type": "text", "text": {"content": str(text or "")[:1700]}},
+            ]
+        },
+    }
+
+
+def b_toggle(title: str, children: list[dict]) -> dict:
+    """노션 API 2단 중첩 준수 (toggle -> flat paragraph/bullet 리스트만 허용)."""
+    return {
+        "object": "block",
+        "type": "toggle",
+        "toggle": {
+            "rich_text": [{"type": "text", "text": {"content": str(title or "")[:1800]}, "annotations": {"bold": True}}],
+            "children": children[:90],
+        },
     }
 
 
@@ -2506,11 +2727,11 @@ def replace_auto_segment_section(
             notion_request("DELETE", f"https://api.notion.com/v1/blocks/{b['id']}")
             time.sleep(0.15)
 
-    for i in range(0, len(main_blocks), 80):
+    for i in range(0, len(main_blocks), 60):
         notion_request(
             "PATCH",
             f"https://api.notion.com/v1/blocks/{page_id}/children",
-            {"children": main_blocks[i : i + 80]},
+            {"children": main_blocks[i : i + 60]},
         )
         time.sleep(0.25)
 
@@ -2641,8 +2862,31 @@ def build_company_artifacts(
         blocks.append(b_heading(3, f"{idx + 1}. {seg['name']}"))
         blocks.append(b_embed(seg_url))
 
-        for b_txt in (seg.get("bullets") or [])[:4]:
-            blocks.append(b_bullet(b_txt))
+        drv = seg.get("drivers") or {}
+        if drv.get("rev_headline") or drv.get("op_headline"):
+            if drv.get("rev_headline"):
+                blocks.append(b_labeled_bullet("📈 매출 동인:", drv["rev_headline"]))
+            if drv.get("op_headline"):
+                blocks.append(b_labeled_bullet("💰 영업이익·마진 동인:", drv["op_headline"]))
+            if drv.get("watch_kpi"):
+                blocks.append(b_labeled_bullet("🔎 핵심 체크포인트:", drv["watch_kpi"]))
+        else:
+            for b_txt in (seg.get("bullets") or [])[:4]:
+                blocks.append(b_bullet(b_txt))
+
+        toggle_children: list[dict] = []
+        if drv.get("revenue_drivers"):
+            toggle_children.append(b_para("📈 매출 변동 요인 (P × Q · 제품믹스 · 가격/수요 · 수주/Capa)", bold=True))
+            toggle_children.extend(b_bullet(x) for x in drv["revenue_drivers"])
+        if drv.get("margin_drivers"):
+            toggle_children.append(b_para("💰 영업이익 · 마진 변동 요인 (원가 · 고정비 · 가동률 · 판관비/R&D · 환율)", bold=True))
+            toggle_children.extend(b_bullet(x) for x in drv["margin_drivers"])
+        if drv.get("capex_supply_risks"):
+            toggle_children.append(b_para("🏭 투자(CAPEX) · 공급망 · 주요 리스크", bold=True))
+            toggle_children.extend(b_bullet(x) for x in drv["capex_supply_risks"])
+
+        if toggle_children:
+            blocks.append(b_toggle(f"🔍 [{seg['name']}] 매출 · 영업이익 핵심 동인 상세 (공시 기반)", toggle_children))
 
         if len(subs) >= 2:
             sub_cols = []
@@ -2658,7 +2902,6 @@ def build_company_artifacts(
             for t in (sub.get("bullets") or [])[:3]:
                 blocks.append(b_bullet(t))
 
-    # 컨센서스(네이버) vs 커스텀(직접 산출) 듀얼 모드 시뮬레이터
     fc_payload = build_forecast_payload(
         name, market, ticker, currency, company_props, data, anchor, naver_cons=naver_cons
     )
@@ -2671,7 +2914,7 @@ def build_company_artifacts(
     blocks.append(b_heading(2, "• 향후 이익 추정 (컨센서스 vs 커스텀)"))
     blocks.append(
         b_para(
-            "💡 [📊 컨센서스]에서 네이버 증권 컨센서스(3개년)를 확인하고, [✏️ 커스텀]에서 사업부별 성장률·OPM·배수를 직접 입력해 시각차를 비교하세요. 확정 시나리오는 [📋 노션 표 복사]로 [AUTO_SEG_END] 아래에 붙여넣어 보존합니다.",
+            "💡 [📊 컨센서스]에서 네이버 증권 컨센서스(3개년)를 확인하고, [✏️ 커스텀]에서 위 사업부별 매출·영업이익 동인을 근거로 성장률·OPM·배수를 직접 입력해 비교하세요. 확정 시나리오는 [📋 노션 표 복사]로 [AUTO_SEG_END] 아래에 붙여넣어 보존합니다.",
             color="gray",
             italic=True,
         )
@@ -2699,7 +2942,7 @@ def build_company_artifacts(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Auto-build segment charts & Consensus/Custom forecast board in Notion.")
+    parser = argparse.ArgumentParser(description="Auto-build segment charts, P&L drivers & Consensus/Custom forecast board in Notion.")
     parser.add_argument("--ticker", default="", help="특정 티커만 실행 (예: 005930 또는 NVDA)")
     parser.add_argument("--stage", default="Research", help="티커 미지정 시 대상 Stage (기본: Research)")
     parser.add_argument("--start-year", type=int, default=2020, help="시계열 시작 연도 (기본: 2020)")
@@ -2750,7 +2993,7 @@ def main() -> None:
             if stg == args.stage:
                 targets.append(p)
 
-    print(f"[INFO] Segment + Consensus/Custom sync targets={len(targets)} | StartYear={args.start_year} | Models={gemini_models[:4]}")
+    print(f"[INFO] Segment + P&L Drivers sync targets={len(targets)} | StartYear={args.start_year} | Models={gemini_models[:4]}")
     if not targets:
         print(f"[ERROR] No matching company found (ticker='{target_ticker}', stage='{args.stage}')")
         sys.exit(1)
@@ -2765,6 +3008,7 @@ def main() -> None:
         market = get_text(pr, "Market").upper()
         ticker = get_text(pr, "Ticker").strip()
         filing_id = get_text(pr, "Filing_ID").strip()
+        bm_type = get_text(pr, "BM_Type").strip()
         currency = get_text(pr, "Currency").upper() or ("KRW" if market == "KR" else "USD")
 
         if not filing_id or market not in ("KR", "US"):
@@ -2772,19 +3016,29 @@ def main() -> None:
             continue
 
         try:
-            print(f"[RUN] {name} ({market}:{ticker}) | Filing_ID={filing_id}")
+            print(f"[RUN] {name} ({market}:{ticker}) | Filing_ID={filing_id} | BM={bm_type or 'N/A'}")
             if market == "KR":
-                filing_text, source_label = collect_kr_filing_context(filing_id, start_year=args.start_year)
+                num_text, drv_text, source_label = collect_kr_filing_context(filing_id, start_year=args.start_year)
                 naver_cons = fetch_naver_consensus(ticker)
             else:
-                filing_text, source_label = collect_us_filing_context(filing_id, start_year=args.start_year)
+                num_text, drv_text, source_label = collect_us_filing_context(filing_id, start_year=args.start_year)
                 naver_cons = None
 
             anchor = fetch_company_financials_history(fin_db_id, pid, currency, start_year=args.start_year)
             raw_json = extract_segments_with_gemini(
-                name, market, currency, filing_text, anchor, gemini_models, start_year=args.start_year
+                name, market, currency, num_text, anchor, gemini_models, start_year=args.start_year
             )
             norm_data, val_status = normalize_and_validate(raw_json, anchor, start_year=args.start_year)
+
+            if drv_text.strip():
+                try:
+                    drv_json = extract_segment_drivers_with_gemini(
+                        name, market, bm_type, norm_data, drv_text, gemini_models
+                    )
+                    merge_driver_insights(norm_data, drv_json)
+                except Exception as drv_e:
+                    print(f"  -> [WARN] Step 2 driver deep-dive skipped for {name}: {drv_e}")
+
             art = build_company_artifacts(
                 name, market, ticker, currency, pr, norm_data, anchor, naver_cons, source_label, val_status, pages_base
             )
