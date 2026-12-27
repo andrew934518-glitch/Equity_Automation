@@ -233,212 +233,442 @@ def parse_amount(val: str | None) -> float | None:
         return None
 
 
-def fetch_dart_annual_history(corp_code: str, max_years: int = 6) -> list[dict]:
-    cur_year = datetime.now(KST).year
-    records = []
-    for year in range(cur_year, cur_year - max_years - 2, -1):
-        if len(records) >= max_years:
-            break
-        found = None
-        for fs_div in ("CFS", "OFS"):
-            url = "https://opendart.fss.or.kr/api/fnlttSinglAcntAll.json"
-            params = {
-                "crtfc_key": DART_API_KEY,
-                "corp_code": corp_code.zfill(8),
-                "bsns_year": str(year),
-                "reprt_code": "11011",
-                "fs_div": fs_div,
+def fetch_dart_single_report(corp_code: str, year: int, reprt_code: str) -> dict | None:
+    for fs_div in ("CFS", "OFS"):
+        url = "https://opendart.fss.or.kr/api/fnlttSinglAcntAll.json"
+        params = {
+            "crtfc_key": DART_API_KEY,
+            "corp_code": corp_code.zfill(8),
+            "bsns_year": str(year),
+            "reprt_code": reprt_code,
+            "fs_div": fs_div,
+        }
+        try:
+            resp = requests.get(url, params=params, timeout=30)
+            resp.raise_for_status()
+            data = resp.json()
+        except Exception:
+            continue
+        if data.get("status") != "000":
+            continue
+
+        rev = op_inc = net_parent = net_total = None
+        rev_cum = op_cum = net_parent_cum = net_total_cum = None
+        eq_parent = eq_total = liab_total = None
+
+        for row in data.get("list", []):
+            sj = row.get("sj_div")
+            aid = (row.get("account_id") or "").strip()
+            anm = (row.get("account_nm") or "").replace(" ", "").strip()
+            amt = parse_amount(row.get("thstrm_amount"))
+            add_amt = parse_amount(row.get("thstrm_add_amount"))
+
+            if sj in ("IS", "CIS"):
+                if rev is None and (
+                    aid in ("ifrs-full_Revenue", "ifrs_Revenue")
+                    or anm in ("매출액", "영업수익", "수익(매출액)")
+                ):
+                    rev = amt
+                    rev_cum = add_amt
+                elif op_inc is None and (
+                    aid == "dart_OperatingIncomeLoss"
+                    or anm in ("영업이익", "영업이익(손실)")
+                ):
+                    op_inc = amt
+                    op_cum = add_amt
+                elif net_parent is None and (
+                    aid in (
+                        "ifrs-full_ProfitLossAttributableToOwnersOfParent",
+                        "ifrs_ProfitLossAttributableToOwnersOfParent",
+                    )
+                    or ("지배기업" in anm and ("순이익" in anm or "당기순이익" in anm))
+                ):
+                    net_parent = amt
+                    net_parent_cum = add_amt
+                elif net_total is None and (
+                    aid in ("ifrs-full_ProfitLoss", "ifrs_ProfitLoss")
+                    or anm in ("당기순이익", "당기순이익(손실)")
+                ):
+                    net_total = amt
+                    net_total_cum = add_amt
+            elif sj == "BS":
+                if eq_parent is None and (
+                    aid in ("ifrs-full_EquityAttributableToOwnersOfParent", "ifrs_EquityAttributableToOwnersOfParent")
+                    or ("지배기업" in anm and "자본" in anm)
+                ):
+                    eq_parent = amt
+                elif eq_total is None and (
+                    aid in ("ifrs-full_Equity", "ifrs_Equity")
+                    or anm in ("자본총계",)
+                ):
+                    eq_total = amt
+                elif liab_total is None and (
+                    aid in ("ifrs-full_Liabilities", "ifrs_Liabilities")
+                    or anm in ("부채총계",)
+                ):
+                    liab_total = amt
+
+        net_inc = net_parent if net_parent is not None else net_total
+        net_cum = net_parent_cum if net_parent_cum is not None else net_total_cum
+        equity = eq_parent if eq_parent is not None else eq_total
+        if rev is not None or op_inc is not None or net_inc is not None:
+            return {
+                "revenue": rev,
+                "op_income": op_inc,
+                "net_income": net_inc,
+                "revenue_cum": rev_cum,
+                "op_income_cum": op_cum,
+                "net_income_cum": net_cum,
+                "equity": equity,
+                "liabilities": liab_total,
             }
-            try:
-                resp = requests.get(url, params=params, timeout=30)
-                resp.raise_for_status()
-                data = resp.json()
-            except Exception:
+    return None
+
+
+def fetch_dart_history(corp_code: str, max_years: int = 6) -> tuple[list[dict], list[dict]]:
+    cur_year = datetime.now(KST).year
+    annual_records = []
+    quarterly_records = []
+    q_end_dates = {1: "03-31", 2: "06-30", 3: "09-30", 4: "12-31"}
+    q_codes = [(1, "11013"), (2, "11012"), (3, "11014")]
+
+    for year in range(cur_year - max_years, cur_year + 1):
+        yr_q: dict[int, dict] = {}
+        for q_num, rcode in q_codes:
+            rep = fetch_dart_single_report(corp_code, year, rcode)
+            time.sleep(0.08)
+            if not rep:
                 continue
-            if data.get("status") != "000":
-                continue
+            yr_q[q_num] = rep
+            rev = rep["revenue"]
+            op = rep["op_income"]
+            ni = rep["net_income"]
+            if q_num == 2 and 1 in yr_q:
+                if rev is None and rep["revenue_cum"] is not None and yr_q[1]["revenue"] is not None:
+                    rev = rep["revenue_cum"] - yr_q[1]["revenue"]
+                if op is None and rep["op_income_cum"] is not None and yr_q[1]["op_income"] is not None:
+                    op = rep["op_income_cum"] - yr_q[1]["op_income"]
+                if ni is None and rep["net_income_cum"] is not None and yr_q[1]["net_income"] is not None:
+                    ni = rep["net_income_cum"] - yr_q[1]["net_income"]
+            elif q_num == 3 and 2 in yr_q:
+                p_rev = yr_q[2]["revenue_cum"] or ((yr_q[1]["revenue"] + yr_q[2]["revenue"]) if (1 in yr_q and yr_q[1]["revenue"] is not None and yr_q[2]["revenue"] is not None) else None)
+                p_op = yr_q[2]["op_income_cum"] or ((yr_q[1]["op_income"] + yr_q[2]["op_income"]) if (1 in yr_q and yr_q[1]["op_income"] is not None and yr_q[2]["op_income"] is not None) else None)
+                p_ni = yr_q[2]["net_income_cum"] or ((yr_q[1]["net_income"] + yr_q[2]["net_income"]) if (1 in yr_q and yr_q[1]["net_income"] is not None and yr_q[2]["net_income"] is not None) else None)
+                if rev is None and rep["revenue_cum"] is not None and p_rev is not None:
+                    rev = rep["revenue_cum"] - p_rev
+                if op is None and rep["op_income_cum"] is not None and p_op is not None:
+                    op = rep["op_income_cum"] - p_op
+                if ni is None and rep["net_income_cum"] is not None and p_ni is not None:
+                    ni = rep["net_income_cum"] - p_ni
 
-            rev = op_inc = net_parent = net_total = None
-            eq_parent = eq_total = liab_total = None
+            quarterly_records.append({
+                "year": year,
+                "quarter": q_num,
+                "end_date": f"{year}-{q_end_dates[q_num]}",
+                "revenue": rev,
+                "op_income": op,
+                "net_income": ni,
+                "equity": rep["equity"],
+                "liabilities": rep["liabilities"],
+            })
 
-            for row in data.get("list", []):
-                sj = row.get("sj_div")
-                aid = (row.get("account_id") or "").strip()
-                anm = (row.get("account_nm") or "").replace(" ", "").strip()
-                amt = parse_amount(row.get("thstrm_amount"))
-                if amt is None:
-                    continue
+        ann = fetch_dart_single_report(corp_code, year, "11011")
+        time.sleep(0.08)
+        if ann:
+            annual_records.append({
+                "year": year,
+                "end_date": f"{year}-12-31",
+                "revenue": ann["revenue"],
+                "op_income": ann["op_income"],
+                "net_income": ann["net_income"],
+                "equity": ann["equity"],
+                "liabilities": ann["liabilities"],
+            })
 
-                if sj in ("IS", "CIS"):
-                    if rev is None and (
-                        aid in ("ifrs-full_Revenue", "ifrs_Revenue")
-                        or anm in ("매출액", "영업수익", "수익(매출액)")
-                    ):
-                        rev = amt
-                    elif op_inc is None and (
-                        aid == "dart_OperatingIncomeLoss"
-                        or anm in ("영업이익", "영업이익(손실)")
-                    ):
-                        op_inc = amt
-                    elif net_parent is None and (
-                        aid in (
-                            "ifrs-full_ProfitLossAttributableToOwnersOfParent",
-                            "ifrs_ProfitLossAttributableToOwnersOfParent",
-                        )
-                        or ("지배기업" in anm and ("순이익" in anm or "당기순이익" in anm))
-                    ):
-                        net_parent = amt
-                    elif net_total is None and (
-                        aid in ("ifrs-full_ProfitLoss", "ifrs_ProfitLoss")
-                        or anm in ("당기순이익", "당기순이익(손실)")
-                    ):
-                        net_total = amt
-                elif sj == "BS":
-                    if eq_parent is None and (
-                        aid in ("ifrs-full_EquityAttributableToOwnersOfParent", "ifrs_EquityAttributableToOwnersOfParent")
-                        or ("지배기업" in anm and "자본" in anm)
-                    ):
-                        eq_parent = amt
-                    elif eq_total is None and (
-                        aid in ("ifrs-full_Equity", "ifrs_Equity")
-                        or anm in ("자본총계",)
-                    ):
-                        eq_total = amt
-                    elif liab_total is None and (
-                        aid in ("ifrs-full_Liabilities", "ifrs_Liabilities")
-                        or anm in ("부채총계",)
-                    ):
-                        liab_total = amt
+            def derive_q4(metric: str) -> float | None:
+                a_val = ann.get(metric)
+                if a_val is None:
+                    return None
+                q3_cum = yr_q.get(3, {}).get(f"{metric}_cum")
+                if q3_cum is not None:
+                    return a_val - q3_cum
+                parts = [yr_q.get(q, {}).get(metric) for q in (1, 2, 3)]
+                if all(p is not None for p in parts):
+                    return a_val - sum(parts)
+                return None
 
-            net_inc = net_parent if net_parent is not None else net_total
-            equity = eq_parent if eq_parent is not None else eq_total
-            if rev is not None or op_inc is not None or net_inc is not None:
-                found = {
+            q4_rev = derive_q4("revenue")
+            q4_op = derive_q4("op_income")
+            q4_ni = derive_q4("net_income")
+            if any(v is not None for v in (q4_rev, q4_op, q4_ni)):
+                quarterly_records.append({
                     "year": year,
+                    "quarter": 4,
                     "end_date": f"{year}-12-31",
-                    "revenue": rev,
-                    "op_income": op_inc,
-                    "net_income": net_inc,
-                    "equity": equity,
-                    "liabilities": liab_total,
-                }
-                break
-        if found:
-            records.append(found)
-        time.sleep(0.12)
+                    "revenue": q4_rev,
+                    "op_income": q4_op,
+                    "net_income": q4_ni,
+                    "equity": ann["equity"],
+                    "liabilities": ann["liabilities"],
+                })
 
-    records.sort(key=lambda x: x["year"])
-    return records
+    annual_records.sort(key=lambda x: x["year"])
+    quarterly_records.sort(key=lambda x: (x["year"], x["quarter"]))
+    return annual_records[-max_years:], quarterly_records[-(max_years * 4):]
 
 
-def extract_sec_annual_series(
-    facts: dict, concepts: list[str], unit_key: str = "USD", is_instant: bool = False
-) -> dict[int, tuple[str, float]]:
-    by_year: dict[int, tuple[str, str, float]] = {}
+def collect_sec_facts(
+    facts: dict,
+    concepts: list[str],
+    unit_key: str = "USD",
+    mode: str = "annual",
+) -> list[tuple[str, str, str, float]]:
+    out = []
+    valid_forms = (
+        ("10-K", "10-K/A", "20-F", "20-F/A")
+        if mode == "annual"
+        else ("10-Q", "10-Q/A", "10-K", "10-K/A", "20-F", "20-F/A")
+    )
     for taxonomy in ("us-gaap", "ifrs-full", "dei"):
         tax_dict = facts.get(taxonomy, {})
         for concept in concepts:
             units = tax_dict.get(concept, {}).get("units", {}).get(unit_key, [])
             for item in units:
-                if item.get("form") not in ("10-K", "10-K/A", "20-F", "20-F/A"):
+                if item.get("form") not in valid_forms:
                     continue
                 val = item.get("val")
                 end = item.get("end")
-                start = item.get("start")
+                start = item.get("start") or ""
                 filed = item.get("filed", "")
                 if val is None or not end:
                     continue
-                if not is_instant and start:
+                if mode != "instant":
+                    if not start:
+                        continue
                     try:
                         days = (
                             datetime.strptime(end, "%Y-%m-%d")
                             - datetime.strptime(start, "%Y-%m-%d")
                         ).days
-                        if days < 330:
-                            continue
                     except ValueError:
                         continue
-                year = int(end[:4])
-                prev = by_year.get(year)
-                if prev is None or (end, filed) > (prev[0], prev[1]):
-                    by_year[year] = (end, filed, float(val))
-    return {y: (v[0], v[2]) for y, v in by_year.items()}
+                    if mode == "annual" and not (330 <= days <= 385):
+                        continue
+                    if mode == "quarter" and not (70 <= days <= 110):
+                        continue
+                    if mode == "ytd9" and not (240 <= days <= 295):
+                        continue
+                out.append((start, end, filed, float(val)))
+    return out
 
 
-def fetch_sec_annual_history(cik: str, max_years: int = 6) -> list[dict]:
+def fetch_sec_history(cik: str, max_years: int = 6) -> tuple[list[dict], list[dict]]:
     url = f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik.zfill(10)}.json"
     resp = requests.get(url, headers=SEC_HEADERS, timeout=30)
     resp.raise_for_status()
     facts = resp.json().get("facts", {})
 
-    rev_s = extract_sec_annual_series(
-        facts,
-        [
-            "Revenues",
-            "RevenueFromContractWithCustomerExcludingAssessedTax",
-            "SalesRevenueNet",
-            "Revenue",
-        ],
-    )
-    op_s = extract_sec_annual_series(
-        facts, ["OperatingIncomeLoss", "ProfitLossFromOperatingActivities"]
-    )
-    ni_s = extract_sec_annual_series(
-        facts, ["NetIncomeLoss", "ProfitLossAttributableToOwnersOfParent", "ProfitLoss"]
-    )
-    eq_s = extract_sec_annual_series(
-        facts,
-        [
-            "StockholdersEquity",
-            "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest",
-            "Equity",
-        ],
-        is_instant=True,
-    )
-    liab_s = extract_sec_annual_series(facts, ["Liabilities"], is_instant=True)
+    rev_c = [
+        "Revenues",
+        "RevenueFromContractWithCustomerExcludingAssessedTax",
+        "SalesRevenueNet",
+        "Revenue",
+    ]
+    op_c = ["OperatingIncomeLoss", "ProfitLossFromOperatingActivities"]
+    ni_c = ["NetIncomeLoss", "ProfitLossAttributableToOwnersOfParent", "ProfitLoss"]
+    eq_c = [
+        "StockholdersEquity",
+        "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest",
+        "Equity",
+    ]
+    liab_c = ["Liabilities"]
 
-    all_years = sorted(set(rev_s) | set(ni_s) | set(op_s))[-max_years:]
-    records = []
+    def latest_by_year(entries: list[tuple[str, str, str, float]]) -> dict[int, tuple[str, str, float]]:
+        by_y: dict[int, tuple[str, str, str, float]] = {}
+        for start, end, filed, val in entries:
+            y = int(end[:4])
+            prev = by_y.get(y)
+            if prev is None or (end, filed) > (prev[1], prev[2]):
+                by_y[y] = (start, end, filed, val)
+        return {y: (v[0], v[1], v[3]) for y, v in by_y.items()}
+
+    def latest_instant_map(entries: list[tuple[str, str, str, float]]) -> dict[str, float]:
+        by_end: dict[str, tuple[str, float]] = {}
+        for _, end, filed, val in entries:
+            prev = by_end.get(end)
+            if prev is None or filed > prev[0]:
+                by_end[end] = (filed, val)
+        return {k: v[1] for k, v in by_end.items()}
+
+    eq_inst = latest_instant_map(collect_sec_facts(facts, eq_c, mode="instant"))
+    liab_inst = latest_instant_map(collect_sec_facts(facts, liab_c, mode="instant"))
+
+    def nearest_bs(bs_map: dict[str, float], target_end: str) -> float | None:
+        t_dt = datetime.strptime(target_end, "%Y-%m-%d")
+        best_val = None
+        best_diff = 15
+        for d_str, val in bs_map.items():
+            diff = abs((datetime.strptime(d_str, "%Y-%m-%d") - t_dt).days)
+            if diff < best_diff:
+                best_diff = diff
+                best_val = val
+        return best_val
+
+    rev_a = latest_by_year(collect_sec_facts(facts, rev_c, mode="annual"))
+    op_a = latest_by_year(collect_sec_facts(facts, op_c, mode="annual"))
+    ni_a = latest_by_year(collect_sec_facts(facts, ni_c, mode="annual"))
+
+    all_years = sorted(set(rev_a) | set(ni_a) | set(op_a))[-max_years:]
+    annual_records = []
     for y in all_years:
-        end_date = (rev_s.get(y) or ni_s.get(y) or op_s.get(y) or (f"{y}-12-31", None))[0]
-        records.append({
+        meta = rev_a.get(y) or ni_a.get(y) or op_a.get(y)
+        start_d, end_d = meta[0], meta[1]
+        annual_records.append({
             "year": y,
-            "end_date": end_date,
-            "revenue": rev_s.get(y, (None, None))[1],
-            "op_income": op_s.get(y, (None, None))[1],
-            "net_income": ni_s.get(y, (None, None))[1],
-            "equity": eq_s.get(y, (None, None))[1],
-            "liabilities": liab_s.get(y, (None, None))[1],
+            "start_date": start_d,
+            "end_date": end_d,
+            "revenue": rev_a.get(y, (None, None, None))[2],
+            "op_income": op_a.get(y, (None, None, None))[2],
+            "net_income": ni_a.get(y, (None, None, None))[2],
+            "equity": nearest_bs(eq_inst, end_d),
+            "liabilities": nearest_bs(liab_inst, end_d),
         })
-    return records
+
+    raw_q = {
+        "revenue": collect_sec_facts(facts, rev_c, mode="quarter"),
+        "op_income": collect_sec_facts(facts, op_c, mode="quarter"),
+        "net_income": collect_sec_facts(facts, ni_c, mode="quarter"),
+    }
+    raw_ytd9 = {
+        "revenue": collect_sec_facts(facts, rev_c, mode="ytd9"),
+        "op_income": collect_sec_facts(facts, op_c, mode="ytd9"),
+        "net_income": collect_sec_facts(facts, ni_c, mode="ytd9"),
+    }
+
+    q_by_end: dict[str, dict] = {}
+    for metric, entries in raw_q.items():
+        best: dict[str, tuple[str, str, float]] = {}
+        for start, end, filed, val in entries:
+            if end not in best or filed > best[end][1]:
+                best[end] = (start, filed, val)
+        for end, (start, _, val) in best.items():
+            q_by_end.setdefault(end, {"start_date": start, "end_date": end})
+            q_by_end[end][metric] = val
+
+    ytd9_by_metric: dict[str, list[tuple[str, str, float]]] = {}
+    for metric, entries in raw_ytd9.items():
+        best_y: dict[tuple[str, str], tuple[str, str, str, float]] = {}
+        for start, end, filed, val in entries:
+            key = (start[:7], end[:7])
+            if key not in best_y or filed > best_y[key][2]:
+                best_y[key] = (start, end, filed, val)
+        ytd9_by_metric[metric] = [(v[0], v[1], v[3]) for v in best_y.values()]
+
+    annual_sorted = sorted(annual_records, key=lambda x: x["end_date"])
+
+    def assign_fy_q(end_str: str) -> tuple[int, int]:
+        e_dt = datetime.strptime(end_str, "%Y-%m-%d")
+        for a in annual_sorted:
+            a_end = datetime.strptime(a["end_date"], "%Y-%m-%d")
+            a_start = (
+                datetime.strptime(a["start_date"], "%Y-%m-%d")
+                if a.get("start_date")
+                else a_end - timedelta(days=364)
+            )
+            if (a_start - timedelta(days=10)) <= e_dt <= (a_end + timedelta(days=10)):
+                elapsed = (e_dt - a_start).days
+                q = min(4, max(1, int(round(elapsed / 91.25))))
+                return a["year"], q
+        if annual_sorted:
+            last_a = annual_sorted[-1]
+            last_end = datetime.strptime(last_a["end_date"], "%Y-%m-%d")
+            if e_dt > last_end + timedelta(days=10):
+                elapsed = (e_dt - last_end).days
+                fy_offset = (elapsed - 1) // 365 + 1
+                rem_days = elapsed - (fy_offset - 1) * 365
+                q = min(4, max(1, int(round(rem_days / 91.25))))
+                return last_a["year"] + fy_offset, q
+        return e_dt.year, (e_dt.month - 1) // 3 + 1
+
+    q_map: dict[tuple[int, int], dict] = {}
+    for end_str, rec in sorted(q_by_end.items()):
+        fy, q = assign_fy_q(end_str)
+        q_map[(fy, q)] = {
+            "year": fy,
+            "quarter": q,
+            "end_date": end_str,
+            "revenue": rec.get("revenue"),
+            "op_income": rec.get("op_income"),
+            "net_income": rec.get("net_income"),
+            "equity": nearest_bs(eq_inst, end_str),
+            "liabilities": nearest_bs(liab_inst, end_str),
+        }
+
+    for a in annual_sorted:
+        fy = a["year"]
+        a_end = a["end_date"]
+        a_start_dt = (
+            datetime.strptime(a["start_date"], "%Y-%m-%d")
+            if a.get("start_date")
+            else datetime.strptime(a_end, "%Y-%m-%d") - timedelta(days=364)
+        )
+        q4 = q_map.get(
+            (fy, 4),
+            {
+                "year": fy,
+                "quarter": 4,
+                "end_date": a_end,
+                "revenue": None,
+                "op_income": None,
+                "net_income": None,
+                "equity": a.get("equity"),
+                "liabilities": a.get("liabilities"),
+            },
+        )
+        if q4["equity"] is None:
+            q4["equity"] = a.get("equity")
+        if q4["liabilities"] is None:
+            q4["liabilities"] = a.get("liabilities")
+
+        for m in ("revenue", "op_income", "net_income"):
+            if q4.get(m) is not None or a.get(m) is None:
+                continue
+            ytd9_val = None
+            for y_start, _, val in ytd9_by_metric.get(m, []):
+                if abs((datetime.strptime(y_start, "%Y-%m-%d") - a_start_dt).days) <= 12:
+                    ytd9_val = val
+                    break
+            if ytd9_val is not None:
+                q4[m] = a[m] - ytd9_val
+            else:
+                parts = [q_map.get((fy, qq), {}).get(m) for qq in (1, 2, 3)]
+                if all(p is not None for p in parts):
+                    q4[m] = a[m] - sum(parts)
+
+        if any(q4.get(m) is not None for m in ("revenue", "op_income", "net_income")):
+            q_map[(fy, 4)] = q4
+
+    quarterly_records = [q_map[k] for k in sorted(q_map.keys())][-(max_years * 4 + 4):]
+    return annual_records, quarterly_records
 
 
 def enrich_annual_records(records: list[dict], current_shares: float | None) -> list[dict]:
     records = sorted(records, key=lambda x: x["year"])
     for i, r in enumerate(records):
-        rev = r["revenue"]
-        op = r["op_income"]
-        ni = r["net_income"]
-        eq = r["equity"]
-        liab = r["liabilities"]
-
+        rev, op, ni, eq, liab = r["revenue"], r["op_income"], r["net_income"], r["equity"], r["liabilities"]
+        r["period_type"] = "Annual"
+        r["quarter_label"] = "FY"
         r["opm"] = round(op / rev, 4) if (rev and op is not None and rev > 0) else None
         r["roe"] = round(ni / eq, 4) if (eq and ni is not None and eq > 0) else None
         r["debt_ratio"] = round(liab / eq, 4) if (eq and liab is not None and eq > 0) else None
+        r["rev_qoq"] = None
+        r["op_qoq"] = None
 
         if i > 0:
             prev_rev = records[i - 1]["revenue"]
             prev_op = records[i - 1]["op_income"]
-            r["rev_yoy"] = (
-                round((rev - prev_rev) / abs(prev_rev), 4)
-                if (rev is not None and prev_rev and prev_rev > 0)
-                else None
-            )
-            r["op_yoy"] = (
-                round((op - prev_op) / abs(prev_op), 4)
-                if (op is not None and prev_op and prev_op > 0)
-                else None
-            )
+            r["rev_yoy"] = round((rev - prev_rev) / abs(prev_rev), 4) if (rev is not None and prev_rev and prev_rev > 0) else None
+            r["op_yoy"] = round((op - prev_op) / abs(prev_op), 4) if (op is not None and prev_op and prev_op > 0) else None
         else:
             r["rev_yoy"] = None
             r["op_yoy"] = None
@@ -446,6 +676,64 @@ def enrich_annual_records(records: list[dict], current_shares: float | None) -> 
         r["eps"] = (ni / current_shares) if (ni is not None and current_shares and current_shares > 0) else None
         r["bps"] = (eq / current_shares) if (eq is not None and current_shares and current_shares > 0) else None
     return records[-5:]
+
+
+def enrich_quarterly_records(records: list[dict], current_shares: float | None) -> list[dict]:
+    records = sorted(records, key=lambda x: (x["year"], x["quarter"]))
+    by_yq = {(r["year"], r["quarter"]): r for r in records}
+
+    for i, r in enumerate(records):
+        rev, op, ni, eq, liab = r["revenue"], r["op_income"], r["net_income"], r["equity"], r["liabilities"]
+        r["period_type"] = "Quarterly"
+        r["quarter_label"] = f"Q{r['quarter']}"
+        r["opm"] = round(op / rev, 4) if (rev and op is not None and rev > 0) else None
+        r["debt_ratio"] = round(liab / eq, 4) if (eq and liab is not None and eq > 0) else None
+
+        if i >= 3:
+            w = records[i - 3 : i + 1]
+            nis = [x["net_income"] for x in w]
+            revs = [x["revenue"] for x in w]
+            ops = [x["op_income"] for x in w]
+            r["ttm_net_income"] = sum(nis) if all(v is not None for v in nis) else None
+            r["ttm_revenue"] = sum(revs) if all(v is not None for v in revs) else None
+            r["ttm_op_income"] = sum(ops) if all(v is not None for v in ops) else None
+        else:
+            r["ttm_net_income"] = None
+            r["ttm_revenue"] = None
+            r["ttm_op_income"] = None
+
+        if eq and eq > 0:
+            if r["ttm_net_income"] is not None:
+                r["roe"] = round(r["ttm_net_income"] / eq, 4)
+            elif ni is not None:
+                r["roe"] = round((ni * 4) / eq, 4)
+            else:
+                r["roe"] = None
+        else:
+            r["roe"] = None
+
+        prev_y = by_yq.get((r["year"] - 1, r["quarter"]))
+        if prev_y:
+            pr, po = prev_y["revenue"], prev_y["op_income"]
+            r["rev_yoy"] = round((rev - pr) / abs(pr), 4) if (rev is not None and pr and pr > 0) else None
+            r["op_yoy"] = round((op - po) / abs(po), 4) if (op is not None and po and po > 0) else None
+        else:
+            r["rev_yoy"] = None
+            r["op_yoy"] = None
+
+        if i > 0:
+            pq_r, pq_o = records[i - 1]["revenue"], records[i - 1]["op_income"]
+            r["rev_qoq"] = round((rev - pq_r) / abs(pq_r), 4) if (rev is not None and pq_r and pq_r > 0) else None
+            r["op_qoq"] = round((op - pq_o) / abs(pq_o), 4) if (op is not None and pq_o and pq_o > 0) else None
+        else:
+            r["rev_qoq"] = None
+            r["op_qoq"] = None
+
+        r["eps"] = (ni / current_shares) if (ni is not None and current_shares and current_shares > 0) else None
+        r["ttm_eps"] = (r["ttm_net_income"] / current_shares) if (r["ttm_net_income"] is not None and current_shares and current_shares > 0) else None
+        r["bps"] = (eq / current_shares) if (eq is not None and current_shares and current_shares > 0) else None
+
+    return records[-20:]
 
 
 def to_yf_symbol(market: str, exchange: str, ticker: str) -> str:
@@ -556,8 +844,26 @@ def build_band_chart(
     currency: str,
     hist: pd.DataFrame,
     annual_5y: list[dict],
+    quarterly_20q: list[dict],
 ) -> str | None:
-    if hist is None or hist.empty or not annual_5y:
+    if hist is None or hist.empty:
+        return None
+
+    q_points = [
+        {"date": pd.to_datetime(r["end_date"]), "eps": r.get("ttm_eps"), "bps": r.get("bps")}
+        for r in quarterly_20q
+        if r.get("ttm_eps") is not None or r.get("bps") is not None
+    ]
+    if len(q_points) >= 4:
+        fin_rows = q_points
+        basis_tag = "TTM Quarterly"
+    elif annual_5y:
+        fin_rows = [
+            {"date": pd.to_datetime(r["end_date"]), "eps": r.get("eps"), "bps": r.get("bps")}
+            for r in annual_5y
+        ]
+        basis_tag = "Annual"
+    else:
         return None
 
     df = hist[["Close"]].dropna().copy()
@@ -566,18 +872,9 @@ def build_band_chart(
     df.index.name = "date"
 
     fin_df = (
-        pd.DataFrame(
-            [
-                {
-                    "date": pd.to_datetime(r["end_date"]),
-                    "eps": r.get("eps"),
-                    "bps": r.get("bps"),
-                }
-                for r in annual_5y
-            ]
-        )
+        pd.DataFrame(fin_rows)
         .dropna(subset=["date"])
-        .drop_duplicates(subset=["date"])
+        .drop_duplicates(subset=["date"], keep="last")
         .sort_values("date")
     )
     fin_df["date"] = fin_df["date"].astype("datetime64[ns]")
@@ -745,7 +1042,7 @@ def build_band_chart(
             color="#e2e8f0",
         ),
         title=dict(
-            text=f"<b>{company_name}</b> <span style='color:#94a3b8;font-size:13px'>({market}:{ticker})  ·  Last {price_str}</span>",
+            text=f"<b>{company_name}</b> <span style='color:#94a3b8;font-size:13px'>({market}:{ticker})  ·  Last {price_str}  ·  {basis_tag}</span>",
             x=0.01,
             y=0.96,
             font=dict(size=15, color="#f8fafc"),
@@ -912,7 +1209,7 @@ def summarize_filing_with_gemini(
     fin_ctx = ""
     if latest_fin:
         fin_ctx = (
-            f"최근 결산({latest_fin['year']}): "
+            f"최근 실적({latest_fin['year']} {latest_fin.get('quarter_label', 'FY')}): "
             f"OPM={latest_fin.get('opm')}, ROE={latest_fin.get('roe')}, "
             f"RevYoY={latest_fin.get('rev_yoy')}, OPYoY={latest_fin.get('op_yoy')}"
         )
@@ -993,7 +1290,27 @@ def main() -> None:
         fin_db_id,
         {
             "Ticker": {"rich_text": {}},
+            "Period_Type": {
+                "select": {
+                    "options": [
+                        {"name": "Annual", "color": "blue"},
+                        {"name": "Quarterly", "color": "purple"},
+                    ]
+                }
+            },
             "Year": {"number": {"format": "number"}},
+            "Quarter": {
+                "select": {
+                    "options": [
+                        {"name": "FY"},
+                        {"name": "Q1"},
+                        {"name": "Q2"},
+                        {"name": "Q3"},
+                        {"name": "Q4"},
+                    ]
+                }
+            },
+            "Period_End": {"date": {}},
             "Currency": {"select": {"options": [{"name": "KRW"}, {"name": "USD"}]}},
             "Revenue_B": {"number": {"format": "number"}},
             "OpIncome_B": {"number": {"format": "number"}},
@@ -1004,6 +1321,8 @@ def main() -> None:
             "Debt_Ratio": {"number": {"format": "percent"}},
             "Rev_YoY": {"number": {"format": "percent"}},
             "OP_YoY": {"number": {"format": "percent"}},
+            "Rev_QoQ": {"number": {"format": "percent"}},
+            "OP_QoQ": {"number": {"format": "percent"}},
             "EPS": {"number": {"format": "number"}},
             "BPS": {"number": {"format": "number"}},
         },
@@ -1036,11 +1355,15 @@ def main() -> None:
     fil_rel_col = find_prop_by_type(fil_props_meta, "relation", comp_db_id)
 
     companies = query_all_pages(comp_db_id)
-    existing_fin = {
-        get_text(p["properties"], fin_title_col): p["id"]
-        for p in query_all_pages(fin_db_id)
-        if get_text(p["properties"], fin_title_col)
-    }
+    existing_fin: dict[str, dict] = {}
+    for p in query_all_pages(fin_db_id):
+        k = get_text(p["properties"], fin_title_col)
+        if k:
+            existing_fin[k] = {
+                "id": p["id"],
+                "has_meta": bool(get_text(p["properties"], "Period_Type")),
+            }
+
     existing_fil = {
         get_text(p["properties"], "Filing_Key")
         for p in query_all_pages(fil_db_id)
@@ -1048,7 +1371,9 @@ def main() -> None:
     }
 
     usdkrw = get_usdkrw_rate()
-    today_kst = datetime.now(KST).strftime("%Y-%m-%d")
+    now_kst = datetime.now(KST)
+    today_kst = now_kst.strftime("%Y-%m-%d")
+    cur_year = now_kst.year
     dart_map = sec_map = None
     chart_entries = []
 
@@ -1086,23 +1411,37 @@ def main() -> None:
             if price is None:
                 raise RuntimeError(f"Price unavailable for {yf_symbol}")
 
-            raw_hist = []
+            raw_ann, raw_q = [], []
             if filing_id:
                 if market == "KR":
-                    raw_hist = fetch_dart_annual_history(filing_id, max_years=6)
+                    raw_ann, raw_q = fetch_dart_history(filing_id, max_years=6)
                 else:
-                    raw_hist = fetch_sec_annual_history(filing_id, max_years=6)
+                    raw_ann, raw_q = fetch_sec_history(filing_id, max_years=6)
                     time.sleep(0.15)
 
-            annual_5y = enrich_annual_records(raw_hist, mkt["shares"])
-            latest = annual_5y[-1] if annual_5y else None
+            annual_5y = enrich_annual_records(raw_ann, mkt["shares"])
+            quarterly_20q = enrich_quarterly_records(raw_q, mkt["shares"])
+            latest_a = annual_5y[-1] if annual_5y else None
+            latest_q = quarterly_20q[-1] if quarterly_20q else None
 
-            for r in annual_5y:
-                rec_key = f"{ticker}_{r['year']}"
+            for r in annual_5y + quarterly_20q:
+                is_q = r["period_type"] == "Quarterly"
+                rec_key = f"{ticker}_{r['year']}_{r['quarter_label']}" if is_q else f"{ticker}_{r['year']}"
+
+                if (
+                    rec_key in existing_fin
+                    and existing_fin[rec_key]["has_meta"]
+                    and r["year"] < cur_year - 1
+                ):
+                    continue
+
                 fin_payload = {
                     fin_title_col: {"title": [{"text": {"content": rec_key}}]},
                     "Ticker": rt(ticker),
+                    "Period_Type": {"select": {"name": r["period_type"]}},
                     "Year": {"number": r["year"]},
+                    "Quarter": {"select": {"name": r["quarter_label"]}},
+                    "Period_End": {"date": {"start": r["end_date"]}},
                     "Currency": {"select": {"name": currency}},
                     "Revenue_B": {"number": round(r["revenue"] / 1e9, 2) if r["revenue"] is not None else None},
                     "OpIncome_B": {"number": round(r["op_income"] / 1e9, 2) if r["op_income"] is not None else None},
@@ -1113,6 +1452,8 @@ def main() -> None:
                     "Debt_Ratio": {"number": r["debt_ratio"]},
                     "Rev_YoY": {"number": r["rev_yoy"]},
                     "OP_YoY": {"number": r["op_yoy"]},
+                    "Rev_QoQ": {"number": r["rev_qoq"]},
+                    "OP_QoQ": {"number": r["op_qoq"]},
                     "EPS": {"number": round(r["eps"], 2) if r["eps"] is not None else None},
                     "BPS": {"number": round(r["bps"], 2) if r["bps"] is not None else None},
                 }
@@ -1122,19 +1463,22 @@ def main() -> None:
                 if rec_key in existing_fin:
                     notion_request(
                         "PATCH",
-                        f"https://api.notion.com/v1/pages/{existing_fin[rec_key]}",
+                        f"https://api.notion.com/v1/pages/{existing_fin[rec_key]['id']}",
                         {"properties": fin_payload},
                     )
+                    existing_fin[rec_key]["has_meta"] = True
                 else:
                     created = notion_request(
                         "POST",
                         "https://api.notion.com/v1/pages",
                         {"parent": {"database_id": fin_db_id}, "properties": fin_payload},
                     )
-                    existing_fin[rec_key] = created["id"]
+                    existing_fin[rec_key] = {"id": created["id"], "has_meta": True}
                 time.sleep(0.35)
 
-            chart_fname = build_band_chart(name, market, ticker, currency, mkt["hist"], annual_5y)
+            chart_fname = build_band_chart(
+                name, market, ticker, currency, mkt["hist"], annual_5y, quarterly_20q
+            )
             chart_url = f"{pages_base_url}/charts/{chart_fname}" if (chart_fname and pages_base_url) else None
             if chart_fname:
                 chart_entries.append((f"{name} ({market}:{ticker})", chart_fname))
@@ -1152,7 +1496,7 @@ def main() -> None:
                         if f["key"] in existing_fil:
                             continue
                         try:
-                            ai = summarize_filing_with_gemini(name, f, latest, gemini_model)
+                            ai = summarize_filing_with_gemini(name, f, latest_q or latest_a, gemini_model)
                         except Exception as ai_err:
                             print(f"[WARN] Gemini failed for {name} {f['key']}: {ai_err}")
                             continue
@@ -1181,19 +1525,53 @@ def main() -> None:
                 except Exception as fil_err:
                     print(f"[WARN] Filings sync failed for {name}: {fil_err}")
 
-            opm = latest["opm"] if (latest and latest["opm"] is not None) else mkt["yf_opm"]
-            roe = latest["roe"] if (latest and latest["roe"] is not None) else mkt["yf_roe"]
-            rev_yoy = latest["rev_yoy"] if latest else None
-            op_yoy = latest["op_yoy"] if latest else None
-            debt_ratio = latest["debt_ratio"] if latest else None
+            ttm_ni = latest_q.get("ttm_net_income") if latest_q else None
+            ttm_rev = latest_q.get("ttm_revenue") if latest_q else None
+            ttm_op = latest_q.get("ttm_op_income") if latest_q else None
+            latest_eq = (
+                latest_q.get("equity")
+                if (latest_q and latest_q.get("equity"))
+                else (latest_a.get("equity") if latest_a else None)
+            )
 
-            if mcap_local and latest and latest["net_income"] and latest["net_income"] > 0:
-                per = sanitize_ratio(mcap_local / latest["net_income"], 500.0)
+            if ttm_rev and ttm_op is not None and ttm_rev > 0:
+                opm = ttm_op / ttm_rev
+            elif latest_a and latest_a.get("opm") is not None:
+                opm = latest_a["opm"]
+            else:
+                opm = mkt["yf_opm"]
+
+            if latest_q and latest_q.get("roe") is not None:
+                roe = latest_q["roe"]
+            elif latest_a and latest_a.get("roe") is not None:
+                roe = latest_a["roe"]
+            else:
+                roe = mkt["yf_roe"]
+
+            rev_yoy = (
+                latest_q.get("rev_yoy")
+                if (latest_q and latest_q.get("rev_yoy") is not None)
+                else (latest_a.get("rev_yoy") if latest_a else None)
+            )
+            op_yoy = (
+                latest_q.get("op_yoy")
+                if (latest_q and latest_q.get("op_yoy") is not None)
+                else (latest_a.get("op_yoy") if latest_a else None)
+            )
+            debt_ratio = (
+                latest_q.get("debt_ratio")
+                if (latest_q and latest_q.get("debt_ratio") is not None)
+                else (latest_a.get("debt_ratio") if latest_a else None)
+            )
+
+            ni_for_per = ttm_ni if (ttm_ni and ttm_ni > 0) else (latest_a.get("net_income") if latest_a else None)
+            if mcap_local and ni_for_per and ni_for_per > 0:
+                per = sanitize_ratio(mcap_local / ni_for_per, 500.0)
             else:
                 per = sanitize_ratio(mkt["yf_pe"], 500.0)
 
-            if mcap_local and latest and latest["equity"] and latest["equity"] > 0:
-                pbr = sanitize_ratio(mcap_local / latest["equity"], 200.0)
+            if mcap_local and latest_eq and latest_eq > 0:
+                pbr = sanitize_ratio(mcap_local / latest_eq, 200.0)
             else:
                 pbr = sanitize_ratio(mkt["yf_pb"], 200.0)
 
@@ -1226,7 +1604,9 @@ def main() -> None:
                 f"https://api.notion.com/v1/pages/{page_id}",
                 {"properties": comp_update},
             )
-            print(f"[OK] {name} | 5Y={len(annual_5y)} | PER={per} | PBR={pbr} | ROE={roe} | Chart={chart_fname}")
+            print(
+                f"[OK] {name} | Annual={len(annual_5y)} | Quarterly={len(quarterly_20q)} | PER={per} | PBR={pbr} | ROE={roe}"
+            )
             time.sleep(0.35)
 
         except Exception as e:
