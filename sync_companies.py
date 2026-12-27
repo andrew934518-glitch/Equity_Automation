@@ -3,6 +3,7 @@ import json
 import os
 import re
 import time
+import warnings
 import zipfile
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone, timedelta
@@ -14,6 +15,8 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import requests
 import yfinance as yf
+
+warnings.filterwarnings("ignore", category=DeprecationWarning)
 
 NOTION_TOKEN = os.environ["NOTION_TOKEN"].strip()
 COMPANIES_DB_ID = os.environ["NOTION_COMPANIES_DB_ID"].strip()
@@ -130,6 +133,54 @@ def get_pages_base_url() -> str:
         owner, repo = GITHUB_REPO.split("/", 1)
         return f"https://{owner}.github.io/{repo}"
     return ""
+
+
+def resolve_gemini_model() -> str | None:
+    if not GEMINI_API_KEY:
+        return None
+    exclude_terms = (
+        "image", "tts", "audio", "live", "embedding",
+        "aqa", "robotics", "computer-use", "veo", "imagen",
+    )
+    try:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}"
+        resp = requests.get(url, timeout=20)
+        resp.raise_for_status()
+        models = resp.json().get("models", [])
+    except Exception as e:
+        print(f"[WARN] Failed to list Gemini models: {e}")
+        return None
+
+    candidates = []
+    for m in models:
+        if "generateContent" not in m.get("supportedGenerationMethods", []):
+            continue
+        name = m.get("name", "").replace("models/", "").strip()
+        low = name.lower()
+        if not low.startswith("gemini") or any(ex in low for ex in exclude_terms):
+            continue
+        candidates.append(name)
+
+    if not candidates:
+        return None
+
+    for pref in ("gemini-flash-latest", "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"):
+        if pref in candidates:
+            return pref
+
+    flash_models = [c for c in candidates if "flash" in c.lower()]
+    if flash_models:
+        def score(s: str):
+            low = s.lower()
+            nums = [int(x) for x in re.findall(r"\d+", low)[:2]]
+            ver = tuple(nums + [0] * (2 - len(nums)))
+            is_stable = 0 if ("preview" in low or "exp" in low) else 1
+            is_full = 0 if "lite" in low else 1
+            return (ver, is_stable, is_full, s)
+        flash_models.sort(key=score, reverse=True)
+        return flash_models[0]
+
+    return candidates[0]
 
 
 def get_usdkrw_rate() -> float:
@@ -392,7 +443,6 @@ def enrich_annual_records(records: list[dict], current_shares: float | None) -> 
             r["rev_yoy"] = None
             r["op_yoy"] = None
 
-        # 액면분할 왜곡 방지를 위해 수정주가 기준 현재 주식수로 EPS/BPS 산출
         r["eps"] = (ni / current_shares) if (ni is not None and current_shares and current_shares > 0) else None
         r["bps"] = (eq / current_shares) if (eq is not None and current_shares and current_shares > 0) else None
     return records[-5:]
@@ -409,21 +459,10 @@ def fetch_market_and_history(symbol: str) -> dict:
     t = yf.Ticker(symbol)
     price = mcap = shares = yf_pe = yf_pb = yf_opm = yf_roe = None
     try:
-        fi = t.fast_info
-        price = fi.get("lastPrice") or fi.get("previousClose")
-        mcap = fi.get("marketCap")
-        shares = fi.get("shares")
-    except Exception:
-        pass
-
-    try:
         info = t.info or {}
-        if price is None:
-            price = info.get("currentPrice") or info.get("regularMarketPrice")
-        if mcap is None:
-            mcap = info.get("marketCap")
-        if shares is None:
-            shares = info.get("sharesOutstanding")
+        price = info.get("currentPrice") or info.get("regularMarketPrice") or info.get("previousClose")
+        mcap = info.get("marketCap")
+        shares = info.get("sharesOutstanding")
         yf_pe = info.get("trailingPE")
         yf_pb = info.get("priceToBook")
         yf_opm = info.get("operatingMargins")
@@ -691,11 +730,13 @@ def fetch_recent_sec_filings(cik: str, limit: int = 3) -> list[dict]:
     return selected
 
 
-def summarize_filing_with_gemini(company: str, filing: dict, latest_fin: dict | None) -> dict:
-    if not GEMINI_API_KEY:
+def summarize_filing_with_gemini(
+    company: str, filing: dict, latest_fin: dict | None, model_name: str | None
+) -> dict:
+    if not GEMINI_API_KEY or not model_name:
         return {
             "sentiment": "Neutral",
-            "summary": "GEMINI_API_KEY 미설정으로 자동 요약 생략",
+            "summary": "Gemini 모델 미확인으로 자동 요약 생략",
             "key_risk": "",
         }
 
@@ -719,7 +760,7 @@ def summarize_filing_with_gemini(company: str, filing: dict, latest_fin: dict | 
 
     url = (
         "https://generativelanguage.googleapis.com/v1beta/models/"
-        f"gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
+        f"{model_name}:generateContent?key={GEMINI_API_KEY}"
     )
     body = {
         "contents": [{"parts": [{"text": prompt}]}],
@@ -730,7 +771,8 @@ def summarize_filing_with_gemini(company: str, filing: dict, latest_fin: dict | 
     }
     resp = requests.post(url, json=body, timeout=40)
     resp.raise_for_status()
-    txt = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+    txt = resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+    txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt, flags=re.IGNORECASE)
     parsed = json.loads(txt)
     sentiment = parsed.get("sentiment", "Neutral")
     if sentiment not in ("Positive", "Neutral", "Negative"):
@@ -764,8 +806,8 @@ def main() -> None:
     fin_db_id = clean_notion_id(FINANCIALS_DB_ID)
     fil_db_id = clean_notion_id(FILINGS_DB_ID)
     pages_base_url = get_pages_base_url()
+    gemini_model = resolve_gemini_model()
 
-    # 1. 누락 속성 자동 생성
     ensure_db_properties(
         comp_db_id,
         {
@@ -824,7 +866,6 @@ def main() -> None:
     fil_title_col = find_prop_by_type(fil_props_meta, "title")
     fil_rel_col = find_prop_by_type(fil_props_meta, "relation", comp_db_id)
 
-    # 2. 기존 데이터 로드 (중복 방지 / 업서트용)
     companies = query_all_pages(comp_db_id)
     existing_fin = {
         get_text(p["properties"], fin_title_col): p["id"]
@@ -842,7 +883,7 @@ def main() -> None:
     dart_map = sec_map = None
     chart_entries = []
 
-    print(f"Sync start | Companies={len(companies)} | USD/KRW={usdkrw:.2f}")
+    print(f"Sync start | Companies={len(companies)} | USD/KRW={usdkrw:.2f} | Gemini={gemini_model}")
 
     for page in companies:
         page_id = page["id"]
@@ -876,7 +917,6 @@ def main() -> None:
             if price is None:
                 raise RuntimeError(f"Price unavailable for {yf_symbol}")
 
-            # 3. 최근 5개년 재무제표 수집 및 DB_Financials_5Y 업서트
             raw_hist = []
             if filing_id:
                 if market == "KR":
@@ -925,7 +965,6 @@ def main() -> None:
                     existing_fin[rec_key] = created["id"]
                 time.sleep(0.35)
 
-            # 4. 5Y PER/PBR 밴드 차트 생성 및 기업 페이지 자동 임베드
             chart_fname = build_band_chart(name, market, ticker, currency, mkt["hist"], annual_5y)
             chart_url = f"{pages_base_url}/charts/{chart_fname}" if (chart_fname and pages_base_url) else None
             if chart_fname:
@@ -933,41 +972,47 @@ def main() -> None:
             if chart_url:
                 ensure_chart_embed_on_page(page_id, chart_url)
 
-            # 5. 신규 공시 Gemini AI 요약 (이미 기록된 공시는 건너뜀)
+            # 신규 공시 AI 요약 (실패해도 기업 마스터 수치 업데이트는 정상 진행)
             if filing_id:
-                filings = (
-                    fetch_recent_dart_filings(filing_id, limit=3)
-                    if market == "KR"
-                    else fetch_recent_sec_filings(filing_id, limit=3)
-                )
-                for f in filings:
-                    if f["key"] in existing_fil:
-                        continue
-                    ai = summarize_filing_with_gemini(name, f, latest)
-                    fil_payload = {
-                        fil_title_col: {"title": [{"text": {"content": f"[{ticker}] {f['title']}"[:180]}}]},
-                        "Filing_Key": rt(f["key"]),
-                        "Market": {"select": {"name": market}},
-                        "Form_Type": {"select": {"name": f["form"]}},
-                        "Sentiment": {"select": {"name": ai["sentiment"]}},
-                        "AI_Summary": rt(ai["summary"]),
-                        "Key_Risk": rt(ai["key_risk"]),
-                        "Source_URL": {"url": f["url"]},
-                    }
-                    if f["date"]:
-                        fil_payload["Filing_Date"] = {"date": {"start": f["date"]}}
-                    if fil_rel_col:
-                        fil_payload[fil_rel_col] = {"relation": [{"id": page_id}]}
-
-                    notion_request(
-                        "POST",
-                        "https://api.notion.com/v1/pages",
-                        {"parent": {"database_id": fil_db_id}, "properties": fil_payload},
+                try:
+                    filings = (
+                        fetch_recent_dart_filings(filing_id, limit=3)
+                        if market == "KR"
+                        else fetch_recent_sec_filings(filing_id, limit=3)
                     )
-                    existing_fil.add(f["key"])
-                    time.sleep(0.5)
+                    for f in filings:
+                        if f["key"] in existing_fil:
+                            continue
+                        try:
+                            ai = summarize_filing_with_gemini(name, f, latest, gemini_model)
+                        except Exception as ai_err:
+                            print(f"[WARN] Gemini failed for {name} {f['key']}: {ai_err}")
+                            continue
+                        fil_payload = {
+                            fil_title_col: {"title": [{"text": {"content": f"[{ticker}] {f['title']}"[:180]}}]},
+                            "Filing_Key": rt(f["key"]),
+                            "Market": {"select": {"name": market}},
+                            "Form_Type": {"select": {"name": f["form"]}},
+                            "Sentiment": {"select": {"name": ai["sentiment"]}},
+                            "AI_Summary": rt(ai["summary"]),
+                            "Key_Risk": rt(ai["key_risk"]),
+                            "Source_URL": {"url": f["url"]},
+                        }
+                        if f["date"]:
+                            fil_payload["Filing_Date"] = {"date": {"start": f["date"]}}
+                        if fil_rel_col:
+                            fil_payload[fil_rel_col] = {"relation": [{"id": page_id}]}
 
-            # 6. DB_Companies_Master 최신 지표 업데이트
+                        notion_request(
+                            "POST",
+                            "https://api.notion.com/v1/pages",
+                            {"parent": {"database_id": fil_db_id}, "properties": fil_payload},
+                        )
+                        existing_fil.add(f["key"])
+                        time.sleep(0.5)
+                except Exception as fil_err:
+                    print(f"[WARN] Filings sync failed for {name}: {fil_err}")
+
             opm = latest["opm"] if (latest and latest["opm"] is not None) else mkt["yf_opm"]
             roe = latest["roe"] if (latest and latest["roe"] is not None) else mkt["yf_roe"]
             rev_yoy = latest["rev_yoy"] if latest else None
