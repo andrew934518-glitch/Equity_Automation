@@ -1,0 +1,39 @@
+name: Migrate Archive to Notion
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  migrate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install requests
+        run: pip install requests
+
+      - name: Extract 98 images to docs/archive_assets
+        run: python migrate_archive.py --extract-only
+
+      - name: Commit and push image assets for GitHub Pages
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add docs/archive_assets/
+          git diff --staged --quiet || (git commit -m "chore: publish migrated archive images to GitHub Pages" && git push)
+
+      - name: Push structured pages & blocks to Notion
+        env:
+          NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
+          NOTION_COMPANIES_DB_ID: ${{ secrets.NOTION_COMPANIES_DB_ID }}
+          NOTION_GICS_DB_ID: ${{ secrets.NOTION_GICS_DB_ID }}
+        run: python migrate_archive.py --push-notion
