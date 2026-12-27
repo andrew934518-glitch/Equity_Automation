@@ -499,6 +499,56 @@ def sanitize_ratio(val: float | None, max_val: float = 500.0) -> float | None:
     return round(float(val), 2)
 
 
+def compute_clean_bands(
+    ratio_series: pd.Series, current_ratio: float | None, is_pbr: bool = False
+) -> list[float]:
+    s = ratio_series.dropna()
+    s = s[(s > 0) & np.isfinite(s)]
+    if len(s) < 5:
+        return []
+    q25, q50, q75 = s.quantile(0.25), s.quantile(0.50), s.quantile(0.75)
+    iqr = max(q75 - q25, q50 * 0.15)
+    upper_fence = q75 + 1.5 * iqr
+    lower_fence = max(0.05 if is_pbr else 1.0, q25 - 1.5 * iqr)
+    trimmed = s[(s >= lower_fence) & (s <= upper_fence)]
+    if len(trimmed) < 5:
+        trimmed = s
+
+    low = float(trimmed.quantile(0.08))
+    high = float(trimmed.quantile(0.92))
+    if current_ratio and np.isfinite(current_ratio) and current_ratio > 0:
+        low = min(low, current_ratio * 0.85)
+        high = max(high, current_ratio * 1.15)
+        high = min(high, max(current_ratio * 2.2, q75 * 1.25))
+
+    if high <= low * 1.1:
+        low = low * 0.8
+        high = high * 1.2
+
+    raw_step = (high - low) / 4.0
+    if is_pbr:
+        nice_steps = [0.05, 0.1, 0.2, 0.25, 0.5, 1.0, 2.0, 2.5, 5.0, 10.0, 15.0, 20.0]
+    else:
+        nice_steps = [1.0, 2.0, 2.5, 5.0, 10.0, 15.0, 20.0, 25.0, 50.0]
+    step = min(nice_steps, key=lambda x: abs(x - raw_step))
+    if raw_step > nice_steps[-1]:
+        step = round(raw_step / 10.0) * 10.0
+
+    base = np.floor(low / step) * step
+    if base <= 0:
+        base = step
+    bands = [round(base + i * step, 2 if is_pbr else 1) for i in range(5)]
+    while current_ratio and bands[-1] < current_ratio * 0.95:
+        bands = [round(b + step, 2 if is_pbr else 1) for b in bands]
+    return bands
+
+
+def format_mult(m: float, is_pbr: bool) -> str:
+    if is_pbr:
+        return f"{m:.1f}x" if abs(m * 10 - round(m * 10)) < 1e-6 else f"{m:.2f}x"
+    return f"{int(round(m))}x" if abs(m - round(m)) < 1e-6 else f"{m:.1f}x"
+
+
 def build_band_chart(
     company_name: str,
     market: str,
@@ -515,105 +565,224 @@ def build_band_chart(
     df = df.sort_index()
     df.index.name = "date"
 
-    fin_df = pd.DataFrame(
-        [
-            {
-                "date": pd.to_datetime(r["end_date"]),
-                "eps": r.get("eps"),
-                "bps": r.get("bps"),
-            }
-            for r in annual_5y
-        ]
+    fin_df = (
+        pd.DataFrame(
+            [
+                {
+                    "date": pd.to_datetime(r["end_date"]),
+                    "eps": r.get("eps"),
+                    "bps": r.get("bps"),
+                }
+                for r in annual_5y
+            ]
+        )
+        .dropna(subset=["date"])
+        .drop_duplicates(subset=["date"])
+        .sort_values("date")
     )
     fin_df["date"] = fin_df["date"].astype("datetime64[ns]")
-    fin_df = fin_df.sort_values("date")
 
-    merged = pd.merge_asof(df.reset_index(), fin_df, on="date", direction="backward")
-    merged["eps"] = merged["eps"].bfill()
-    merged["bps"] = merged["bps"].bfill()
+    fin_idx = fin_df.set_index("date")[["eps", "bps"]]
+    all_idx = fin_idx.index.union(df.index).sort_values()
+    interp_fin = fin_idx.reindex(all_idx).interpolate(method="time").bfill().ffill()
+    merged = df.join(interp_fin).reset_index()
 
-    fig = make_subplots(
-        rows=2,
-        cols=1,
-        shared_xaxes=True,
-        vertical_spacing=0.10,
-        subplot_titles=(
-            f"{company_name} ({ticker}) — 5Y PER Band",
-            f"{company_name} ({ticker}) — 5Y PBR Band",
-        ),
-    )
+    last_date = merged["date"].iloc[-1]
+    last_price = float(merged["Close"].iloc[-1])
+    last_eps = float(merged["eps"].iloc[-1]) if pd.notna(merged["eps"].iloc[-1]) else None
+    last_bps = float(merged["bps"].iloc[-1]) if pd.notna(merged["bps"].iloc[-1]) else None
 
-    band_colors = ["#22c55e", "#38bdf8", "#facc15", "#fb923c", "#ef4444"]
+    cur_pe = (last_price / last_eps) if (last_eps and last_eps > 0) else None
+    cur_pb = (last_price / last_bps) if (last_bps and last_bps > 0) else None
 
     valid_pe = merged[(merged["eps"].notna()) & (merged["eps"] > 0)].copy()
-    if len(valid_pe) >= 10:
-        pe_series = (valid_pe["Close"] / valid_pe["eps"]).clip(lower=1, upper=300)
-        qs = sorted(set(round(float(pe_series.quantile(q)), 1) for q in (0.10, 0.25, 0.50, 0.75, 0.90)))
-        for mult, col in zip(qs, band_colors):
-            fig.add_trace(
-                go.Scatter(
-                    x=valid_pe["date"],
-                    y=valid_pe["eps"] * mult,
-                    mode="lines",
-                    name=f"PER {mult}x",
-                    line=dict(color=col, width=1.2, dash="dot"),
-                ),
-                row=1,
-                col=1,
-            )
-    fig.add_trace(
-        go.Scatter(
-            x=merged["date"],
-            y=merged["Close"],
-            mode="lines",
-            name=f"Price ({currency})",
-            line=dict(color="#ffffff", width=2.2),
-        ),
-        row=1,
-        col=1,
-    )
+    pe_series = (valid_pe["Close"] / valid_pe["eps"]).clip(lower=1, upper=300) if len(valid_pe) >= 10 else pd.Series(dtype=float)
+    pe_med = float(pe_series.median()) if len(pe_series) else None
+    pe_bands = compute_clean_bands(pe_series, cur_pe, is_pbr=False)
 
     valid_pb = merged[(merged["bps"].notna()) & (merged["bps"] > 0)].copy()
-    if len(valid_pb) >= 10:
-        pb_series = (valid_pb["Close"] / valid_pb["bps"]).clip(lower=0.1, upper=100)
-        qs = sorted(set(round(float(pb_series.quantile(q)), 2) for q in (0.10, 0.25, 0.50, 0.75, 0.90)))
-        for mult, col in zip(qs, band_colors):
+    pb_series = (valid_pb["Close"] / valid_pb["bps"]).clip(lower=0.1, upper=100) if len(valid_pb) >= 10 else pd.Series(dtype=float)
+    pb_med = float(pb_series.median()) if len(pb_series) else None
+    pb_bands = compute_clean_bands(pb_series, cur_pb, is_pbr=True)
+
+    cur_sym = "₩" if currency == "KRW" else "$"
+    price_str = f"{cur_sym}{last_price:,.0f}" if currency == "KRW" else f"{cur_sym}{last_price:,.2f}"
+    pe_sub = f"Now {cur_pe:.1f}x · 5Y Med {pe_med:.1f}x" if (cur_pe and pe_med) else "N/A"
+    pb_sub = f"Now {cur_pb:.2f}x · 5Y Med {pb_med:.2f}x" if (cur_pb and pb_med) else "N/A"
+
+    fig = make_subplots(
+        rows=1,
+        cols=2,
+        horizontal_spacing=0.10,
+        subplot_titles=(
+            f"<b>PER Band</b>  <span style='font-size:11px;color:#94a3b8'>{pe_sub}</span>",
+            f"<b>PBR Band</b>  <span style='font-size:11px;color:#94a3b8'>{pb_sub}</span>",
+        ),
+    )
+
+    line_colors = ["#38bdf8", "#60a5fa", "#94a3b8", "#f59e0b", "#f87171"]
+    fill_colors = [
+        None,
+        "rgba(56, 189, 248, 0.08)",
+        "rgba(148, 163, 184, 0.08)",
+        "rgba(245, 158, 11, 0.08)",
+        "rgba(248, 113, 113, 0.09)",
+    ]
+
+    x_start = merged["date"].iloc[0]
+    x_pad_end = last_date + pd.Timedelta(days=210)
+
+    def add_panel(col_idx: int, valid_df: pd.DataFrame, metric_col: str, bands: list[float], is_pbr: bool):
+        xref = "x" if col_idx == 1 else "x2"
+        yref = "y" if col_idx == 1 else "y2"
+        top_vals = [float(merged["Close"].max())]
+
+        for i, mult in enumerate(bands):
+            y_vals = valid_df[metric_col] * mult
+            top_vals.append(float(y_vals.max()))
+            lbl = format_mult(mult, is_pbr)
             fig.add_trace(
                 go.Scatter(
-                    x=valid_pb["date"],
-                    y=valid_pb["bps"] * mult,
+                    x=valid_df["date"],
+                    y=y_vals,
                     mode="lines",
-                    name=f"PBR {mult}x",
-                    line=dict(color=col, width=1.2, dash="dot"),
+                    name=f"{'PBR' if is_pbr else 'PER'} {lbl}",
+                    showlegend=False,
+                    line=dict(
+                        color=line_colors[i % len(line_colors)],
+                        width=1.1,
+                        dash="dot" if i != 2 else "dash",
+                    ),
+                    fill="tonexty" if i > 0 else None,
+                    fillcolor=fill_colors[i % len(fill_colors)] if i > 0 else None,
+                    hovertemplate=(
+                        f"{lbl}: {cur_sym}%{{y:,.0f}}<extra></extra>"
+                        if currency == "KRW"
+                        else f"{lbl}: {cur_sym}%{{y:,.2f}}<extra></extra>"
+                    ),
                 ),
-                row=2,
-                col=1,
+                row=1,
+                col=col_idx,
             )
-    fig.add_trace(
-        go.Scatter(
-            x=merged["date"],
-            y=merged["Close"],
-            mode="lines",
-            name=f"Price ({currency})",
-            showlegend=False,
-            line=dict(color="#ffffff", width=2.2),
-        ),
-        row=2,
-        col=1,
-    )
+            fig.add_annotation(
+                x=last_date,
+                y=float(y_vals.iloc[-1]),
+                xref=xref,
+                yref=yref,
+                text=f" {lbl}",
+                showarrow=False,
+                xanchor="left",
+                font=dict(
+                    size=10,
+                    color=line_colors[i % len(line_colors)],
+                    family="Inter, -apple-system, sans-serif",
+                ),
+            )
+
+        fig.add_trace(
+            go.Scatter(
+                x=merged["date"],
+                y=merged["Close"],
+                mode="lines",
+                name="Price",
+                showlegend=False,
+                line=dict(color="#f8fafc", width=2.3),
+                hovertemplate=(
+                    f"Price: {cur_sym}%{{y:,.0f}}<extra></extra>"
+                    if currency == "KRW"
+                    else f"Price: {cur_sym}%{{y:,.2f}}<extra></extra>"
+                ),
+            ),
+            row=1,
+            col=col_idx,
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=[last_date],
+                y=[last_price],
+                mode="markers",
+                showlegend=False,
+                marker=dict(color="#f8fafc", size=6, line=dict(color="#0ea5e9", width=1.5)),
+                hoverinfo="skip",
+            ),
+            row=1,
+            col=col_idx,
+        )
+
+        y_max = max(top_vals) * 1.08
+        fig.update_xaxes(
+            range=[x_start, x_pad_end],
+            showgrid=False,
+            zeroline=False,
+            linecolor="rgba(148,163,184,0.22)",
+            tickfont=dict(size=10, color="#94a3b8"),
+            dtick="M12",
+            tickformat="%Y",
+            row=1,
+            col=col_idx,
+        )
+        fig.update_yaxes(
+            range=[0, y_max],
+            showgrid=True,
+            gridcolor="rgba(148,163,184,0.10)",
+            zeroline=False,
+            tickfont=dict(size=10, color="#94a3b8"),
+            tickprefix="" if currency == "KRW" else "$",
+            separatethousands=True,
+            row=1,
+            col=col_idx,
+        )
+
+    add_panel(1, valid_pe, "eps", pe_bands, is_pbr=False)
+    add_panel(2, valid_pb, "bps", pb_bands, is_pbr=True)
 
     fig.update_layout(
         template="plotly_dark",
         paper_bgcolor="#191919",
         plot_bgcolor="#191919",
-        height=680,
-        margin=dict(l=50, r=30, t=60, b=40),
-        legend=dict(orientation="h", yanchor="bottom", y=-0.15, xanchor="center", x=0.5),
+        font=dict(
+            family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
+            color="#e2e8f0",
+        ),
+        title=dict(
+            text=f"<b>{company_name}</b> <span style='color:#94a3b8;font-size:13px'>({market}:{ticker})  ·  Last {price_str}</span>",
+            x=0.01,
+            y=0.96,
+            font=dict(size=15, color="#f8fafc"),
+        ),
+        height=410,
+        margin=dict(l=48, r=42, t=68, b=32),
         hovermode="x unified",
+        hoverlabel=dict(
+            bgcolor="#1e293b",
+            bordercolor="#334155",
+            font=dict(size=11, color="#f8fafc"),
+        ),
     )
+    for ann in fig.layout.annotations:
+        if "Band" in (ann.text or ""):
+            ann.yshift = 6
+
+    inner_html = fig.to_html(
+        include_plotlyjs="cdn",
+        full_html=False,
+        config={"displayModeBar": False, "responsive": True},
+    )
+    full_html = f"""<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+html, body {{ margin: 0; padding: 0; background: #191919; overflow: hidden; width: 100%; height: 100%; }}
+.plotly-graph-div {{ width: 100% !important; height: 100vh !important; }}
+</style>
+</head>
+<body>{inner_html}</body>
+</html>"""
 
     filename = f"{market}_{ticker}.html"
-    fig.write_html(CHARTS_DIR / filename, include_plotlyjs="cdn", full_html=True)
+    (CHARTS_DIR / filename).write_text(full_html, encoding="utf-8")
     return filename
 
 
@@ -972,7 +1141,6 @@ def main() -> None:
             if chart_url:
                 ensure_chart_embed_on_page(page_id, chart_url)
 
-            # 신규 공시 AI 요약 (실패해도 기업 마스터 수치 업데이트는 정상 진행)
             if filing_id:
                 try:
                     filings = (
