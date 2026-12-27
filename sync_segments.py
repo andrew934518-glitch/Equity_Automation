@@ -150,7 +150,6 @@ def resolve_gemini_models() -> list[str]:
         if c not in ordered:
             ordered.append(c)
 
-    # 빠른 응답 모델 우선 탐색 (타임아웃/503 시 예외로 죽지 않고 즉시 다음 모델 테스트)
     probe_body = {
         "contents": [{"parts": [{"text": "OK"}]}],
         "generationConfig": {"maxOutputTokens": 16},
@@ -172,7 +171,7 @@ def resolve_gemini_models() -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# 1. 공시 원문 추출 (KR OpenDART / US SEC EDGAR — 5개년 사업보고서 포함)
+# 1. 공시 원문 추출 (2020년~최신 커버 + 목차 자동 스킵 + 당기/전기 표 통째 발췌)
 # ---------------------------------------------------------------------------
 def html_to_structured_text(raw_html: str) -> str:
     txt = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", raw_html)
@@ -188,28 +187,52 @@ def html_to_structured_text(raw_html: str) -> str:
     return txt.strip()
 
 
-def slice_relevant_windows(full_text: str, keywords: list[str], window: int = 12000, max_total: int = 32000) -> str:
-    chunks = []
+def has_numeric_table(snippet: str) -> bool:
+    pipes = snippet.count("|")
+    nums = len(re.findall(r"\d{1,3}(?:,\d{3})+|\d+\.\d+", snippet))
+    return pipes >= 6 and nums >= 8
+
+
+def slice_relevant_windows(
+    full_text: str,
+    table_keywords: list[str],
+    prose_keywords: list[str] = (),
+    table_window: int = 26000,
+    prose_window: int = 8000,
+    max_total: int = 44000,
+) -> str:
+    chunks: list[str] = []
     seen_ranges: list[tuple[int, int]] = []
     lower_txt = full_text.lower()
 
-    for kw in keywords:
-        start_search = 0
-        hits = 0
-        while hits < 3:
-            idx = lower_txt.find(kw.lower(), start_search)
-            if idx == -1:
-                break
-            start_search = idx + len(kw)
-            s = max(0, idx - 800)
-            e = min(len(full_text), idx + window)
-            if any(not (e <= rs or s >= re_) for rs, re_ in seen_ranges):
-                continue
-            seen_ranges.append((s, e))
-            chunks.append(f"\n--- [발췌: {kw}] ---\n{full_text[s:e]}")
-            hits += 1
-            if sum(len(c) for c in chunks) >= max_total:
-                return "\n".join(chunks)[:max_total]
+    def collect(kw_list, window, require_table: bool, max_hits: int):
+        for kw in kw_list:
+            start_search = 0
+            hits = 0
+            while hits < max_hits:
+                idx = lower_txt.find(kw.lower(), start_search)
+                if idx == -1:
+                    break
+                start_search = idx + len(kw)
+                s = max(0, idx - 600)
+                e = min(len(full_text), idx + window)
+                if any(not (e <= rs or s >= re_) for rs, re_ in seen_ranges):
+                    continue
+                snippet = full_text[s:e]
+                if require_table and not has_numeric_table(snippet):
+                    continue
+                seen_ranges.append((s, e))
+                chunks.append(f"\n--- [발췌: {kw}] ---\n{snippet}")
+                hits += 1
+                if sum(len(c) for c in chunks) >= max_total:
+                    return
+
+    collect(table_keywords, table_window, require_table=True, max_hits=2)
+    if prose_keywords and sum(len(c) for c in chunks) < max_total:
+        collect(prose_keywords, prose_window, require_table=False, max_hits=1)
+
+    if not chunks:
+        collect(table_keywords, table_window, require_table=False, max_hits=2)
 
     if not chunks:
         return full_text[:max_total]
@@ -236,10 +259,17 @@ def fetch_dart_document_text(rcept_no: str) -> str:
     return html_to_structured_text(decoded)
 
 
-def collect_kr_filing_context(corp_code: str) -> tuple[str, str]:
-    bgn_de = (datetime.now(KST) - timedelta(days=1900)).strftime("%Y%m%d")
+def parse_dart_fiscal_year(report_nm: str, rcept_dt: str) -> int:
+    m = re.search(r"\((20\d{2})\.\d{2}\)", report_nm)
+    if m:
+        return int(m.group(1))
+    return int(rcept_dt[:4]) - 1 if len(rcept_dt) >= 4 else 0
+
+
+def collect_kr_filing_context(corp_code: str, start_year: int = 2020) -> tuple[str, str]:
+    bgn_de = f"{start_year}0101"
     url = "https://opendart.fss.or.kr/api/list.json"
-    selected: list[dict] = []
+    selected: list[tuple[dict, bool]] = []
 
     for pblntf_ty in ("A", "C"):
         resp = requests.get(
@@ -249,7 +279,7 @@ def collect_kr_filing_context(corp_code: str) -> tuple[str, str]:
                 "corp_code": corp_code.zfill(8),
                 "bgn_de": bgn_de,
                 "pblntf_ty": pblntf_ty,
-                "page_count": 60,
+                "page_count": 100,
             },
             timeout=30,
         )
@@ -257,52 +287,79 @@ def collect_kr_filing_context(corp_code: str) -> tuple[str, str]:
         if data.get("status") != "000":
             continue
         items = data.get("list", [])
+
         if pblntf_ty == "A":
-            annuals = [x for x in items if "사업보고서" in x.get("report_nm", "")]
+            annual_by_yr: dict[int, dict] = {}
+            for x in items:
+                rnm = x.get("report_nm", "")
+                if "사업보고서" in rnm:
+                    fy = parse_dart_fiscal_year(rnm, x.get("rcept_dt", ""))
+                    if fy >= start_year and fy not in annual_by_yr:
+                        annual_by_yr[fy] = x
+
+            yrs_desc = sorted(annual_by_yr.keys(), reverse=True)
+            latest_ann_dt = annual_by_yr[yrs_desc[0]]["rcept_dt"] if yrs_desc else ""
+
             interim = next(
                 (x for x in items if any(k in x.get("report_nm", "") for k in ("분기보고서", "반기보고서"))),
                 None,
             )
-            if interim and (not annuals or interim["rcept_dt"] > annuals[0]["rcept_dt"]):
-                selected.append(interim)
-            if len(annuals) >= 1:
-                selected.append(annuals[0])
-            if len(annuals) >= 3:
-                selected.append(annuals[2])
-            elif len(annuals) == 2:
-                selected.append(annuals[1])
+            if interim and (not latest_ann_dt or interim["rcept_dt"] > latest_ann_dt):
+                selected.append((interim, True))
+
+            covered: set[int] = set()
+            for idx_y, fy in enumerate(yrs_desc):
+                if fy not in covered:
+                    selected.append((annual_by_yr[fy], idx_y == 0))
+                    covered.add(fy)
+                    covered.add(fy - 1)
+                if len(selected) >= 5:
+                    break
         elif not selected:
             ipo = next((x for x in items if "증권신고서" in x.get("report_nm", "")), None)
             if ipo:
-                selected.append(ipo)
+                selected.append((ipo, True))
 
     if not selected:
         raise RuntimeError(f"No DART periodic/IPO filings found for {corp_code}")
 
-    keywords = [
-        "부문별 정보", "영업부문", "부문별 매출", "주요 제품 및 서비스",
-        "매출 및 수주상황", "연결손익계산서", "사업의 개요",
+    table_keywords = [
+        "부문별 정보",
+        "영업부문",
+        "부문별 매출",
+        "주요 제품 및 서비스",
+        "매출 및 수주상황",
+        "연결손익계산서",
     ]
+    prose_keywords = ["사업의 개요"]
+
     parts, labels = [], []
-    for item in selected[:3]:
+    for item, include_prose in selected[:5]:
         rno, rnm, rdt = item["rcept_no"], item["report_nm"], item["rcept_dt"]
         labels.append(f"{rnm}({rdt})")
         print(f"  -> Downloading DART {rnm} ({rno})...")
         txt = fetch_dart_document_text(rno)
-        sliced = slice_relevant_windows(txt, keywords, window=12000, max_total=32000)
+        sliced = slice_relevant_windows(
+            txt,
+            table_keywords=table_keywords,
+            prose_keywords=prose_keywords if include_prose else (),
+            table_window=26000,
+            prose_window=8000,
+            max_total=42000 if include_prose else 34000,
+        )
         parts.append(f"=== DART 공시: {rnm} ({rdt}) ===\n{sliced}")
         time.sleep(0.2)
 
-    return "\n\n".join(parts)[:92000], ", ".join(labels)
+    return "\n\n".join(parts)[:165000], ", ".join(labels)
 
 
-def collect_us_filing_context(cik: str) -> tuple[str, str]:
+def collect_us_filing_context(cik: str, start_year: int = 2020) -> tuple[str, str]:
     cik10 = cik.zfill(10)
     cik_int = str(int(cik10))
     url = f"https://data.sec.gov/submissions/CIK{cik10}.json"
     recent = requests.get(url, headers=SEC_HEADERS, timeout=30).json()["filings"]["recent"]
 
-    annuals = []
+    annual_by_yr: dict[int, tuple[str, str, str, str]] = {}
     quarterly = None
     for form, dt, acc, doc in zip(
         recent.get("form", []),
@@ -311,42 +368,63 @@ def collect_us_filing_context(cik: str) -> tuple[str, str]:
         recent.get("primaryDocument", []),
     ):
         if form in ("10-K", "20-F"):
-            annuals.append((form, dt, acc, doc))
+            fy = int(dt[:4]) - 1 if len(dt) >= 4 else 0
+            if fy >= start_year and fy not in annual_by_yr:
+                annual_by_yr[fy] = (form, dt, acc, doc)
         elif form == "10-Q" and quarterly is None:
             quarterly = (form, dt, acc, doc)
 
-    chosen = []
-    if quarterly and (not annuals or quarterly[1] > annuals[0][1]):
-        chosen.append(quarterly)
-    if len(annuals) >= 1:
-        chosen.append(annuals[0])
-    if len(annuals) >= 3:
-        chosen.append(annuals[2])
-    elif len(annuals) == 2:
-        chosen.append(annuals[1])
+    yrs_desc = sorted(annual_by_yr.keys(), reverse=True)
+    chosen: list[tuple[tuple[str, str, str, str], bool]] = []
+    if quarterly and (not yrs_desc or quarterly[1] > annual_by_yr[yrs_desc[0]][1]):
+        chosen.append((quarterly, True))
+
+    covered: set[int] = set()
+    for idx_y, fy in enumerate(yrs_desc):
+        if fy not in covered:
+            chosen.append((annual_by_yr[fy], idx_y == 0))
+            covered.add(fy)
+            covered.add(fy - 1)
+            covered.add(fy - 2)
+        if len(chosen) >= 4:
+            break
 
     if not chosen:
         raise RuntimeError(f"No SEC 10-K/10-Q/20-F found for CIK {cik10}")
 
-    keywords = [
-        "segment information", "reportable segments", "disaggregation of revenue",
-        "revenue by", "item 1. business", "operating segments",
+    table_keywords = [
+        "segment information",
+        "reportable segments",
+        "disaggregation of revenue",
+        "revenue by",
+        "operating segments",
     ]
+    prose_keywords = ["item 1. business"]
+
     parts, labels = [], []
-    for form, dt, acc, doc in chosen[:3]:
+    for (form, dt, acc, doc), include_prose in chosen[:4]:
         doc_url = f"https://www.sec.gov/Archives/edgar/data/{cik_int}/{acc.replace('-', '')}/{doc}"
         print(f"  -> Downloading SEC {form} ({dt})...")
         html = requests.get(doc_url, headers=SEC_HEADERS, timeout=45).text
         txt = html_to_structured_text(html)
-        sliced = slice_relevant_windows(txt, keywords, window=12000, max_total=32000)
+        sliced = slice_relevant_windows(
+            txt,
+            table_keywords=table_keywords,
+            prose_keywords=prose_keywords if include_prose else (),
+            table_window=26000,
+            prose_window=8000,
+            max_total=42000 if include_prose else 34000,
+        )
         parts.append(f"=== SEC Filing: {form} ({dt}) ===\n{sliced}")
         labels.append(f"{form}({dt})")
         time.sleep(0.2)
 
-    return "\n\n".join(parts)[:92000], ", ".join(labels)
+    return "\n\n".join(parts)[:165000], ", ".join(labels)
 
 
-def fetch_company_financials_5y(fin_db_id: str, company_page_id: str, currency: str) -> list[dict]:
+def fetch_company_financials_history(
+    fin_db_id: str, company_page_id: str, currency: str, start_year: int = 2020
+) -> list[dict]:
     pages = query_all_pages(
         fin_db_id,
         filter_obj={
@@ -362,7 +440,7 @@ def fetch_company_financials_5y(fin_db_id: str, company_page_id: str, currency: 
         yr = get_num(pr, "Year")
         rev_b = get_num(pr, "Revenue_B")
         op_b = get_num(pr, "OpIncome_B")
-        if yr is not None and rev_b is not None:
+        if yr is not None and int(yr) >= start_year and rev_b is not None:
             mult = 10.0 if currency == "KRW" else 1000.0
             rows.append({
                 "period": str(int(yr)),
@@ -370,11 +448,11 @@ def fetch_company_financials_5y(fin_db_id: str, company_page_id: str, currency: 
                 "op": round(op_b * mult, 2) if op_b is not None else None,
             })
     rows.sort(key=lambda x: x["period"])
-    return rows[-5:]
+    return rows
 
 
 # ---------------------------------------------------------------------------
-# 2. Gemini 구조화 추출 (타임아웃/503/429 자동 재시도 & 모델 우회) + Python 검증
+# 2. Gemini 구조화 추출 + Python 수치 검증 (부문별 OPM 산출 + 단위 자동 승격)
 # ---------------------------------------------------------------------------
 def extract_segments_with_gemini(
     company: str,
@@ -383,60 +461,62 @@ def extract_segments_with_gemini(
     filing_text: str,
     total_anchor: list[dict],
     model_candidates: list[str],
+    start_year: int = 2020,
 ) -> dict:
     unit_target = "억원" if currency == "KRW" else "$M"
     anchor_str = json.dumps(total_anchor, ensure_ascii=False)
 
-    prompt = f"""너는 기관 주식 리서치 애널리스트다. 아래 공시 원문에서 '{company}'의 사업구조와 부문별 매출/영업이익 시계열을 정밀 추출하라.
+    prompt = f"""너는 기관 주식 리서치 애널리스트다. 아래 여러 해의 공시 원문을 통합하여 '{company}'의 사업구조와 {start_year}년 이후 모든 기간의 부문별 매출/영업이익 시계열을 정밀 추출하라.
 
 [기준 정보]
 - 시장: {market} / 목표 통화 단위: {unit_target} (원문 단위가 천원·백만원·조원·$K·$B이면 반드시 {unit_target}으로 정확히 환산)
+- 시작 연도 목표: {start_year}년 이후 전체 ({start_year} ~ 최신 연간 + 최신 분기/반기 누적)
 - 전사 연간 실적 기준표 (단위: {unit_target}, 교차검증용): {anchor_str}
 
 [추출 규칙]
-1. 기간(periods)은 공시 원문에 수치가 기재된 최근 4~5개 연간 기간 + 최신 분기/반기 누적 기간(예: ["2022", "2023", "2024", "2025", "2026.3Q누적"])으로 구성하라.
-2. 전사(total)의 매출과 영업이익(op) 모두 최신 분기/반기 누적 기간까지 공시 원문에서 빠짐없이 찾아 채워라.
-3. **절대 추정하거나 직전 연도 숫자를 복사하지 말라.** 공시에 없는 기간의 부문 수치는 반드시 null로 표기하라.
-4. 대분류 사업부(segments)는 공시 기준 2~4개로 정리하라.
-5. **하위 사업부(sub_segments) 종속 규칙:**
-   - 해당 대분류 아래에 **서로 다른 세부 제품/매출 분류가 2~3개 공시되어 있을 때만** `sub_segments`에 넣어라.
-   - 대분류 매출과 사실상 동일한 단일 항목(예: SDC 아래 '디스플레이 패널' 1개만 있는 경우)은 중복이므로 반드시 `sub_segments: []`로 비워라.
-   - 대분류 내에서 주요 세부 항목 1개만 공시되어 있고 나머지 차액이 명확한 '기타/비메모리' 등이라면 공시 근거가 있을 때만 2개로 구성하라.
-6. 각 대분류·세부 사업부의 bullets는 2~3개 한국어 핵심 문장으로 작성하라(수익인식·과금 방식, 핵심 제품/고객사, 마진/진입장벽, 성장 드라이버).
-7. 비중(%)이나 OPM(%)은 계산하지 말고 공시 원문의 매출(revenue)과 영업이익(op, 미공시 시 null 배열) 숫자만 정확히 추출하라.
+1. **기간(periods) 완전성:** {start_year}년부터 공시에 존재하는 모든 연간 기간과 최신 분기/반기 누적 기간을 오름차순으로 빠짐없이 구성하라(예: ["2020", "2021", "2022", "2023", "2024", "2025", "2026.3Q누적"]).
+2. **당기 + 전기 표 모두 추출:** 한국 사업보고서의 '부문별 정보' 주석은 한 공시에 당기와 전기(2개년) 표가 각각 따로 적혀 있다. 첨부된 모든 사업보고서(예: 2025·2023·2021년)의 당기·전기 표를 모두 대조하여 {start_year}년부터 최신까지 빈칸이 없도록 채워라.
+3. **과거 사업부 명칭 개편 대응:** 과거 연도에 사업부가 통합/개편된 경우(예: 삼성전자 CE+IM → DX 통합), 재작성된 비교표 수치를 우선 사용하고, 재작성 전 공시라면 통합 대상 부문을 합산해 최신 사업부 시계열에 연결한 뒤 `notes`에 개편 사실을 1줄로 명시하라.
+4. **절대 추정하거나 직전 연도 숫자를 복사하지 말라.** 어떤 공시에도 존재하지 않는 연도(예: {start_year}년 이후 설립/상장)만 null로 표기하라.
+5. 대분류 사업부(segments)는 최신 공시 기준 2~4개로 정리하고, 공시 주석에 부문별 영업이익(op)이 기재되어 있으면 반드시 빠짐없이 추출하라.
+6. **하위 사업부(sub_segments) 종속 규칙:**
+   - 해당 대분류 아래에 서로 다른 세부 제품/매출 분류가 2~3개 공시되어 있을 때만 `sub_segments`에 넣어라.
+   - 대분류와 사실상 동일한 단일 항목(예: SDC 아래 '디스플레이 패널' 1개)은 중복이므로 반드시 `sub_segments: []`로 비워라.
+7. 각 대분류·세부 사업부의 bullets는 2~3개 한국어 핵심 문장으로 작성하라(수익인식·과금 방식, 핵심 제품/고객사, 마진/진입장벽, 성장 드라이버).
+8. 비중(%)이나 OPM(%)은 계산하지 말고 매출(revenue)과 영업이익(op, 미공시 시 null) 숫자만 정확히 추출하라.
 
 [반드시 출력할 JSON 스키마]
 {{
   "unit": "{unit_target}",
   "business_summary": "1. 동사의 사업구조는 ... 로 구성된다.",
-  "periods": ["2022", "2023", "2024", "2025", "2026.3Q누적"],
+  "periods": ["2020", "2021", "2022", "2023", "2024", "2025", "2026.3Q누적"],
   "total": {{
-    "revenue": [100.0, 110.0, 120.0, 150.0, 130.0],
-    "op": [10.0, 8.0, 15.0, 22.0, 19.0]
+    "revenue": [100.0, 110.0, 120.0, 130.0, 140.0, 150.0, 130.0],
+    "op": [10.0, 12.0, 14.0, 8.0, 15.0, 22.0, 19.0]
   }},
   "segments": [
     {{
       "name": "대분류 사업부명",
-      "revenue": [55.0, 60.0, 75.0, 95.0, 80.0],
-      "op": [null, null, null, null, null],
+      "revenue": [50.0, 55.0, 60.0, 65.0, 75.0, 95.0, 80.0],
+      "op": [5.0, 6.0, 7.0, 4.0, 8.0, 12.0, 10.0],
       "bullets": ["핵심 특성 1", "핵심 특성 2"],
       "sub_segments": [
         {{
           "name": "세부 항목 1",
-          "revenue": [35.0, 40.0, 50.0, 65.0, 55.0],
-          "op": [null, null, null, null, null],
+          "revenue": [30.0, 35.0, 40.0, 42.0, 50.0, 65.0, 55.0],
+          "op": [null, null, null, null, null, null, null],
           "bullets": ["세부 설명 1", "세부 설명 2"]
         }},
         {{
           "name": "세부 항목 2",
-          "revenue": [20.0, 20.0, 25.0, 30.0, 25.0],
-          "op": [null, null, null, null, null],
+          "revenue": [20.0, 20.0, 20.0, 23.0, 25.0, 30.0, 25.0],
+          "op": [null, null, null, null, null, null, null],
           "bullets": ["세부 설명 1", "세부 설명 2"]
         }}
       ]
     }}
   ],
-  "notes": "내부거래 제거, 단위 환산, 사업부 개편 등 특이사항 1줄"
+  "notes": "내부거래 제거, 단위 환산, 사업부 개편(예: 2020~2021 CE+IM 합산) 등 특이사항 1줄"
 }}
 
 [공시 원문 발췌]
@@ -452,7 +532,7 @@ def extract_segments_with_gemini(
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent?key={GEMINI_API_KEY}"
         for attempt in range(3):
             try:
-                resp = requests.post(url, json=body, timeout=120)
+                resp = requests.post(url, json=body, timeout=150)
             except requests.exceptions.RequestException as e:
                 last_err = f"{m} network/timeout error: {e}"
                 print(f"  -> [RETRY] {last_err}")
@@ -477,40 +557,54 @@ def extract_segments_with_gemini(
     raise RuntimeError(f"All Gemini models failed. Last error: {last_err}")
 
 
-def normalize_and_validate(data: dict) -> tuple[dict, str]:
-    periods = [str(p) for p in data.get("periods", [])]
-    data["periods"] = periods
-    n = len(periods)
-    if n == 0:
+def normalize_and_validate(data: dict, start_year: int = 2020) -> tuple[dict, str]:
+    raw_periods = [str(p).strip() for p in data.get("periods", [])]
+    raw_n = len(raw_periods)
+    if raw_n == 0:
         raise RuntimeError("Gemini returned empty periods.")
 
-    def pad(arr):
+    keep_idx = []
+    for i, p in enumerate(raw_periods):
+        m = re.match(r"^(20\d{2})", p)
+        if not m or int(m.group(1)) >= start_year:
+            keep_idx.append(i)
+    if not keep_idx:
+        keep_idx = list(range(raw_n))
+
+    periods = [raw_periods[i] for i in keep_idx]
+    data["periods"] = periods
+    n = len(periods)
+
+    def pad_and_trim(arr):
         arr = arr if isinstance(arr, list) else []
-        out = []
-        for i in range(n):
+        full = []
+        for i in range(raw_n):
             v = arr[i] if i < len(arr) else None
             try:
-                out.append(round(float(v), 2) if v is not None else None)
+                full.append(round(float(v), 2) if v is not None else None)
             except (TypeError, ValueError):
-                out.append(None)
-        return out
+                full.append(None)
+        return [full[i] for i in keep_idx]
+
+    def calc_opm(rev_arr, op_arr):
+        return [
+            round((o / r) * 100.0, 1) if (r is not None and r > 0 and o is not None) else None
+            for r, o in zip(rev_arr, op_arr)
+        ]
 
     tot = data.setdefault("total", {})
-    tot["revenue"] = pad(tot.get("revenue"))
-    tot["op"] = pad(tot.get("op"))
-    tot["opm"] = [
-        round((o / r) * 100.0, 1) if (r and r > 0 and o is not None) else None
-        for r, o in zip(tot["revenue"], tot["op"])
-    ]
+    tot["revenue"] = pad_and_trim(tot.get("revenue"))
+    tot["op"] = pad_and_trim(tot.get("op"))
+    tot["opm"] = calc_opm(tot["revenue"], tot["op"])
 
     segs = data.get("segments", []) or []
     for seg in segs:
-        seg["revenue"] = pad(seg.get("revenue"))
-        seg["op"] = pad(seg.get("op"))
+        seg["revenue"] = pad_and_trim(seg.get("revenue"))
+        seg["op"] = pad_and_trim(seg.get("op"))
         subs = (seg.get("sub_segments") or [])[:3]
         for sub in subs:
-            sub["revenue"] = pad(sub.get("revenue"))
-            sub["op"] = pad(sub.get("op"))
+            sub["revenue"] = pad_and_trim(sub.get("revenue"))
+            sub["op"] = pad_and_trim(sub.get("op"))
 
         if len(subs) == 1:
             sub_vals = [v for v in subs[0]["revenue"] if v is not None]
@@ -529,17 +623,21 @@ def normalize_and_validate(data: dict) -> tuple[dict, str]:
         for i in range(n)
     ]
 
+    # 비중(%)과 사업부별 OPM(%)은 단위 승격 전에 정밀 계산
     for seg in segs:
         seg["share"] = [
             round((v / d) * 100.0, 1) if (v is not None and d and d > 0) else None
             for v, d in zip(seg["revenue"], denoms)
         ]
+        seg["opm"] = calc_opm(seg["revenue"], seg["op"])
         for sub in seg.get("sub_segments") or []:
             sub["share"] = [
                 round((v / d) * 100.0, 1) if (v is not None and d and d > 0) else None
                 for v, d in zip(sub["revenue"], denoms)
             ]
+            sub["opm"] = calc_opm(sub["revenue"], sub["op"])
 
+    # 정합성 검증 (단위 승격 전 기준)
     status = "검증 통과"
     if seg_sums[-1] is not None and tot["revenue"][-1] and tot["revenue"][-1] > 0:
         diff_pct = abs(seg_sums[-1] - tot["revenue"][-1]) / tot["revenue"][-1] * 100.0
@@ -547,6 +645,36 @@ def normalize_and_validate(data: dict) -> tuple[dict, str]:
             status = f"⚠️ 검수 권장 (부문합 vs 전사 괴리 {diff_pct:.1f}% — 내부거래 제거/단위 확인)"
         else:
             status = f"정합성 통과 (부문합 vs 전사 차이 {diff_pct:.1f}%)"
+
+    # 자동 단위 승격: 억원 >= 100,000 (10조원 이상, 6자리+) -> 조원 / $M >= 100,000 ($100B+) -> $B
+    all_money = [v for v in tot["revenue"] + tot["op"] if v is not None]
+    for seg in segs:
+        all_money.extend(v for v in seg["revenue"] + seg["op"] if v is not None)
+        for sub in seg.get("sub_segments") or []:
+            all_money.extend(v for v in sub["revenue"] + sub["op"] if v is not None)
+
+    max_abs = max((abs(v) for v in all_money), default=0.0)
+    unit = (data.get("unit") or "").strip()
+    scale_div = 1.0
+    if unit == "억원" and max_abs >= 100000.0:
+        scale_div = 10000.0
+        data["unit"] = "조원"
+    elif unit == "$M" and max_abs >= 100000.0:
+        scale_div = 1000.0
+        data["unit"] = "$B"
+
+    if scale_div > 1.0:
+        def rescale(arr):
+            return [round(v / scale_div, 2) if v is not None else None for v in arr]
+
+        tot["revenue"] = rescale(tot["revenue"])
+        tot["op"] = rescale(tot["op"])
+        for seg in segs:
+            seg["revenue"] = rescale(seg["revenue"])
+            seg["op"] = rescale(seg["op"])
+            for sub in seg.get("sub_segments") or []:
+                sub["revenue"] = rescale(sub["revenue"])
+                sub["op"] = rescale(sub["op"])
 
     return data, status
 
@@ -566,10 +694,15 @@ function hexToRgba(hex, alpha) {
 function fmtVal(v, unit) {
   if (v === null || v === undefined) return "";
   const absV = Math.abs(v);
-  const s = absV >= 1000
-    ? v.toLocaleString('en-US', { maximumFractionDigits: 0 })
-    : v.toLocaleString('en-US', { maximumFractionDigits: 1 });
-  return unit === "%" ? s + "%" : s;
+  if (unit === "%") {
+    return v.toLocaleString('en-US', { maximumFractionDigits: 1 }) + "%";
+  }
+  if (unit === "조원" || unit === "$B") {
+    const digits = absV >= 10 ? 1 : 2;
+    return v.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+  }
+  const digits = absV >= 1000 ? 0 : 1;
+  return v.toLocaleString('en-US', { maximumFractionDigits: digits });
 }
 
 function renderCardPlot(cardIdx, tabIdx) {
@@ -584,7 +717,8 @@ function renderCardPlot(cardIdx, tabIdx) {
   const maxV = valid.length ? Math.max(...valid) : 10;
   const span = Math.max(Math.abs(maxV - minV), 1);
   const yMin = minV < 0 ? minV - span * 0.22 : 0;
-  const yMax = maxV + span * 0.26;
+  const yMax = maxV + span * 0.28;
+  const hoverFmt = (t.unit === '조원' || t.unit === '$B') ? ',.2f' : ',.1f';
 
   const trace = {
     x: X_IDX,
@@ -593,35 +727,37 @@ function renderCardPlot(cardIdx, tabIdx) {
     mode: 'lines+markers+text',
     text: texts,
     textposition: 'top center',
-    textfont: { size: 11, color: '#e5e7eb' },
+    textfont: { size: 10.5, color: '#e5e7eb' },
     cliponaxis: false,
     fill: 'tozeroy',
     fillcolor: hexToRgba(t.color, 0.13),
     line: { color: t.color, width: 2.2, shape: 'linear' },
     marker: { size: 5.5, color: t.color, line: { color: '#1d1d1d', width: 1.5 } },
     customdata: PERIODS,
-    hovertemplate: '%{customdata}<br><b>' + t.label + '</b>: %{y:,.1f} ' + t.unit + '<extra></extra>'
+    hovertemplate: '%{customdata}<br><b>' + t.label + '</b>: %{y:' + hoverFmt + '} ' + t.unit + '<extra></extra>'
   };
 
   const layout = {
     paper_bgcolor: 'rgba(0,0,0,0)',
     plot_bgcolor: 'rgba(0,0,0,0)',
-    margin: { l: 46, r: 26, t: 18, b: 26 },
+    margin: { l: 48, r: 28, t: 18, b: 26 },
     xaxis: {
       tickmode: 'array',
       tickvals: X_IDX,
       ticktext: PERIODS,
-      range: [-0.42, Math.max(PERIODS.length - 0.58, 0.58)],
+      range: [-0.45, Math.max(PERIODS.length - 0.55, 0.55)],
       showgrid: false, zeroline: false,
-      tickfont: { size: 10.5, color: '#9ca3af' },
+      tickfont: { size: 10, color: '#9ca3af' },
       linecolor: 'rgba(156,163,175,0.2)'
     },
     yaxis: {
       range: [yMin, yMax],
+      exponentformat: 'none',
+      separatethousands: true,
       showgrid: true, gridcolor: 'rgba(156,163,175,0.11)',
       zeroline: true, zerolinecolor: 'rgba(156,163,175,0.26)',
       tickfont: { size: 10, color: '#9ca3af' },
-      ticksuffix: t.unit === '%' ? '%' : ''
+      ticksuffix: t.unit === '%' ? '%' : (t.unit === '조원' ? '조' : '')
     },
     showlegend: false
   };
@@ -854,15 +990,30 @@ def b_columns(cols: list[list[dict]]) -> dict:
 
 def b_raw_table(periods: list[str], data: dict) -> dict:
     unit = data.get("unit", "")
-    header = [f"구분 ({unit})"] + periods
+    header = [f"구분 ({unit} / %)"] + periods
     rows = [header]
-    rows.append(["전사 매출"] + [str(v) if v is not None else "-" for v in data["total"]["revenue"]])
+
+    def fmt_cell(v, is_pct: bool = False) -> str:
+        if v is None:
+            return "-"
+        if is_pct:
+            return f"{v:.1f}%"
+        return f"{v:,.2f}" if unit in ("조원", "$B") else f"{v:,.1f}"
+
+    rows.append(["전사 매출"] + [fmt_cell(v) for v in data["total"]["revenue"]])
     if any(v is not None for v in data["total"]["op"]):
-        rows.append(["전사 영업이익"] + [str(v) if v is not None else "-" for v in data["total"]["op"]])
+        rows.append(["전사 영업이익"] + [fmt_cell(v) for v in data["total"]["op"]])
+    if any(v is not None for v in data["total"]["opm"]):
+        rows.append(["전사 OPM (%)"] + [fmt_cell(v, True) for v in data["total"]["opm"]])
+
     for seg in data.get("segments", []) or []:
-        rows.append([f"[대] {seg['name']}"] + [str(v) if v is not None else "-" for v in seg["revenue"]])
+        rows.append([f"[대] {seg['name']} 매출"] + [fmt_cell(v) for v in seg["revenue"]])
+        if any(v is not None for v in seg.get("op", [])):
+            rows.append([f"[대] {seg['name']} OP"] + [fmt_cell(v) for v in seg["op"]])
+        if any(v is not None for v in seg.get("opm", [])):
+            rows.append([f"[대] {seg['name']} OPM"] + [fmt_cell(v, True) for v in seg["opm"]])
         for sub in seg.get("sub_segments", []) or []:
-            rows.append([f"  └ {sub['name']}"] + [str(v) if v is not None else "-" for v in sub["revenue"]])
+            rows.append([f"  └ {sub['name']} 매출"] + [fmt_cell(v) for v in sub["revenue"]])
 
     width = len(header)
     table_rows = []
@@ -1018,6 +1169,8 @@ def build_company_artifacts(
         ]
         if any(v is not None for v in seg.get("op", [])):
             p_tabs.append({"label": "OP", "values": seg["op"], "unit": unit, "color": "#f2cc8f"})
+        if any(v is not None for v in seg.get("opm", [])):
+            p_tabs.append({"label": "OPM", "values": seg["opm"], "unit": "%", "color": "#81b29a"})
         parent_card = {"title": f"{seg['name']} ({unit})", "tabs": p_tabs}
 
         child_cards = []
@@ -1029,6 +1182,8 @@ def build_company_artifacts(
             ]
             if any(v is not None for v in sub.get("op", [])):
                 s_tabs.append({"label": "OP", "values": sub["op"], "unit": unit, "color": "#f2cc8f"})
+            if any(v is not None for v in sub.get("opm", [])):
+                s_tabs.append({"label": "OPM", "values": sub["opm"], "unit": "%", "color": "#81b29a"})
             child_cards.append({"title": f"{sub['name']} ({unit})", "tabs": s_tabs})
 
         seg_fname = f"{prefix}_seg_{idx}.html"
@@ -1081,6 +1236,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Auto-build segment charts & business overview in Notion.")
     parser.add_argument("--ticker", default="", help="특정 티커만 실행 (예: 005930 또는 NVDA)")
     parser.add_argument("--stage", default="Research", help="티커 미지정 시 대상 Stage (기본: Research)")
+    parser.add_argument("--start-year", type=int, default=2020, help="시계열 시작 연도 (기본: 2020)")
     parser.add_argument("--prepare-manifest", default="", help="HTML 생성 후 노션 반영 대기 매니페스트 경로 저장")
     parser.add_argument("--apply-manifest", default="", help="GitHub Pages 배포 확인 후 매니페스트를 노션에 반영")
     args = parser.parse_args()
@@ -1128,7 +1284,7 @@ def main() -> None:
             if stg == args.stage:
                 targets.append(p)
 
-    print(f"[INFO] Segment sync targets={len(targets)} | Models={gemini_models[:4]}")
+    print(f"[INFO] Segment sync targets={len(targets)} | StartYear={args.start_year} | Models={gemini_models[:4]}")
     if not targets:
         print(f"[ERROR] No matching company found (ticker='{target_ticker}', stage='{args.stage}')")
         sys.exit(1)
@@ -1152,24 +1308,26 @@ def main() -> None:
         try:
             print(f"[RUN] {name} ({market}:{ticker}) | Filing_ID={filing_id}")
             if market == "KR":
-                filing_text, source_label = collect_kr_filing_context(filing_id)
+                filing_text, source_label = collect_kr_filing_context(filing_id, start_year=args.start_year)
             else:
-                filing_text, source_label = collect_us_filing_context(filing_id)
+                filing_text, source_label = collect_us_filing_context(filing_id, start_year=args.start_year)
 
-            anchor = fetch_company_financials_5y(fin_db_id, pid, currency)
-            raw_json = extract_segments_with_gemini(name, market, currency, filing_text, anchor, gemini_models)
-            norm_data, val_status = normalize_and_validate(raw_json)
+            anchor = fetch_company_financials_history(fin_db_id, pid, currency, start_year=args.start_year)
+            raw_json = extract_segments_with_gemini(
+                name, market, currency, filing_text, anchor, gemini_models, start_year=args.start_year
+            )
+            norm_data, val_status = normalize_and_validate(raw_json, start_year=args.start_year)
             art = build_company_artifacts(market, ticker, norm_data, source_label, val_status, pages_base)
             art.update({"page_id": pid, "name": name, "ticker": ticker})
 
             if args.prepare_manifest:
                 manifest_items.append(art)
-                print(f"[PREPARED] {name} | Segments={len(norm_data.get('segments', []))} | {val_status}")
+                print(f"[PREPARED] {name} | Unit={norm_data['unit']} | Periods={norm_data['periods']} | Segments={len(norm_data.get('segments', []))} | {val_status}")
             else:
                 replace_auto_segment_section(
                     pid, art["main_blocks"], art["toggle_title"], art["raw_table"], art["end_marker"]
                 )
-                print(f"[OK] {name} | Segments={len(norm_data.get('segments', []))} | {val_status}")
+                print(f"[OK] {name} | Unit={norm_data['unit']} | Periods={norm_data['periods']} | Segments={len(norm_data.get('segments', []))} | {val_status}")
             time.sleep(0.5)
         except Exception as e:
             errors += 1
