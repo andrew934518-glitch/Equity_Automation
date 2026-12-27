@@ -1,5 +1,5 @@
 <!doctype html>
-<!-- ver:20261227212934 -->
+<!-- ver:20261227214322 -->
 <html lang="ko">
 <head>
 <meta charset="utf-8">
@@ -53,7 +53,7 @@
 <div class="page">
   <div class="card parent-card">
   <div class="hdr">
-    <div class="title-wrap"><span class="title">Harman (조원)</span></div>
+    <div class="title-wrap"><span class="title">SDC (조원)</span></div>
     <div class="tabs"><button class="tab-btn active" data-card="0" data-tab="0" onclick="renderCardPlot(0,0)">Rev</button><button class="tab-btn" data-card="0" data-tab="1" onclick="renderCardPlot(0,1)">비중</button><button class="tab-btn" data-card="0" data-tab="2" onclick="renderCardPlot(0,2)">OP</button><button class="tab-btn" data-card="0" data-tab="3" onclick="renderCardPlot(0,3)">OPM</button></div>
   </div>
   <div class="plot" id="plot-0"></div>
@@ -62,7 +62,7 @@
 </div>
 <script>
 const PERIODS = ["2020", "2021", "2022", "2023", "2024", "2025", "2026.3Q누적"];
-const CARDS = [{"title": "Harman (조원)", "tabs": [{"label": "Rev", "values": [0.92, 1.0, 1.32, 1.44, 1.43, 1.58, 1.27], "unit": "조원", "color": "#f2cc8f"}, {"label": "비중", "values": [3.9, 3.6, 4.4, 5.6, 4.7, 4.7, 2.9], "unit": "%", "color": "#94a3b8"}, {"label": "OP", "values": [0.06, 0.06, 0.09, 0.12, 0.13, 0.15, 0.12], "unit": "조원", "color": "#f2cc8f"}, {"label": "OPM", "values": [6.0, 6.0, 6.7, 8.2, 9.2, 9.7, 9.8], "unit": "%", "color": "#81b29a"}]}];
+const CARDS = [{"title": "SDC (조원)", "tabs": [{"label": "Rev", "values": [null, 31.71, 34.38, 30.98, 29.16, 29.84, 22.18], "unit": "조원", "color": "#f2cc8f"}, {"label": "비중", "values": [null, 11.3, 11.4, 12.0, 9.7, 8.9, 5.1], "unit": "%", "color": "#94a3b8"}, {"label": "OP", "values": [null, 4.46, 5.95, 5.57, 3.73, 4.12, 1.24], "unit": "조원", "color": "#f2cc8f"}, {"label": "OPM", "values": [null, 14.1, 17.3, 18.0, 12.8, 13.8, 5.6], "unit": "%", "color": "#81b29a"}]}];
 const X_IDX = PERIODS.map((_, i) => i);
 
 function hexToRgba(hex, alpha) {

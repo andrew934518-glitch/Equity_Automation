@@ -1,5 +1,5 @@
 <!doctype html>
-<!-- ver:20261227212934 -->
+<!-- ver:20261227214322 -->
 <html lang="ko">
 <head>
 <meta charset="utf-8">
@@ -60,26 +60,20 @@
 </div>
   <div class="sub-wrap">
   <div class="sub-hdr">└ 하위 세부 사업부문</div>
-  <div class="sub-grid" style="grid-template-columns: repeat(2, minmax(0, 1fr));">
+  <div class="sub-grid" style="grid-template-columns: repeat(1, minmax(0, 1fr));">
     <div class="card child-card">
   <div class="hdr">
     <div class="title-wrap"><span class="title">메모리 (조원)</span></div>
     <div class="tabs"><button class="tab-btn active" data-card="1" data-tab="0" onclick="renderCardPlot(1,0)">Rev</button><button class="tab-btn" data-card="1" data-tab="1" onclick="renderCardPlot(1,1)">비중</button></div>
   </div>
   <div class="plot" id="plot-1"></div>
-</div><div class="card child-card">
-  <div class="hdr">
-    <div class="title-wrap"><span class="title">디스플레이 패널 (조원)</span></div>
-    <div class="tabs"><button class="tab-btn active" data-card="2" data-tab="0" onclick="renderCardPlot(2,0)">Rev</button><button class="tab-btn" data-card="2" data-tab="1" onclick="renderCardPlot(2,1)">비중</button></div>
-  </div>
-  <div class="plot" id="plot-2"></div>
 </div>
   </div>
 </div>
 </div>
 <script>
 const PERIODS = ["2020", "2021", "2022", "2023", "2024", "2025", "2026.3Q누적"];
-const CARDS = [{"title": "DS 부문 (조원)", "tabs": [{"label": "Rev", "values": [7.03, 9.42, 9.85, 6.66, 11.11, 13.01, 35.24], "unit": "조원", "color": "#81b29a"}, {"label": "비중", "values": [29.7, 33.7, 32.6, 25.7, 36.9, 39.0, 81.2], "unit": "%", "color": "#94a3b8"}, {"label": "OP", "values": [1.88, 2.92, 2.38, -1.49, 1.51, 2.49, 24.62], "unit": "조원", "color": "#f2cc8f"}, {"label": "OPM", "values": [26.7, 31.0, 24.2, -22.3, 13.6, 19.1, 69.9], "unit": "%", "color": "#81b29a"}]}, {"title": "메모리 (조원)", "tabs": [{"label": "Rev", "values": [5.55, 7.26, 6.85, 4.41, 8.45, 10.41, 33.63], "unit": "조원", "color": "#60a5fa"}, {"label": "비중", "values": [23.5, 26.0, 22.7, 17.0, 28.1, 31.2, 77.5], "unit": "%", "color": "#94a3b8"}]}, {"title": "디스플레이 패널 (조원)", "tabs": [{"label": "Rev", "values": [3.06, 3.17, 3.44, 3.1, 2.92, 2.98, 2.22], "unit": "조원", "color": "#c084fc"}, {"label": "비중", "values": [12.9, 11.3, 11.4, 12.0, 9.7, 8.9, 5.1], "unit": "%", "color": "#94a3b8"}]}];
+const CARDS = [{"title": "DS 부문 (조원)", "tabs": [{"label": "Rev", "values": [null, 125.09, 98.46, 66.59, 111.07, 130.13, 352.41], "unit": "조원", "color": "#81b29a"}, {"label": "비중", "values": [null, 44.7, 32.6, 25.7, 36.9, 39.0, 81.2], "unit": "%", "color": "#94a3b8"}, {"label": "OP", "values": [null, 33.73, 23.82, -14.88, 15.09, 24.86, 246.21], "unit": "조원", "color": "#f2cc8f"}, {"label": "OPM", "values": [null, 27.0, 24.2, -22.3, 13.6, 19.1, 69.9], "unit": "%", "color": "#81b29a"}]}, {"title": "메모리 (조원)", "tabs": [{"label": "Rev", "values": [null, 72.6, 68.53, 44.13, 84.46, 104.08, 336.31], "unit": "조원", "color": "#60a5fa"}, {"label": "비중", "values": [null, 26.0, 22.7, 17.0, 28.1, 31.2, 77.5], "unit": "%", "color": "#94a3b8"}]}];
 const X_IDX = PERIODS.map((_, i) => i);
 
 function hexToRgba(hex, alpha) {

@@ -1,5 +1,5 @@
 <!doctype html>
-<!-- ver:20261227212934 -->
+<!-- ver:20261227214322 -->
 <html lang="ko">
 <head>
 <meta charset="utf-8">
@@ -58,28 +58,11 @@
   </div>
   <div class="plot" id="plot-0"></div>
 </div>
-  <div class="sub-wrap">
-  <div class="sub-hdr">└ 하위 세부 사업부문</div>
-  <div class="sub-grid" style="grid-template-columns: repeat(2, minmax(0, 1fr));">
-    <div class="card child-card">
-  <div class="hdr">
-    <div class="title-wrap"><span class="title">TV, 모니터 등 (조원)</span></div>
-    <div class="tabs"><button class="tab-btn active" data-card="1" data-tab="0" onclick="renderCardPlot(1,0)">Rev</button><button class="tab-btn" data-card="1" data-tab="1" onclick="renderCardPlot(1,1)">비중</button></div>
-  </div>
-  <div class="plot" id="plot-1"></div>
-</div><div class="card child-card">
-  <div class="hdr">
-    <div class="title-wrap"><span class="title">스마트폰 등 (조원)</span></div>
-    <div class="tabs"><button class="tab-btn active" data-card="2" data-tab="0" onclick="renderCardPlot(2,0)">Rev</button><button class="tab-btn" data-card="2" data-tab="1" onclick="renderCardPlot(2,1)">비중</button></div>
-  </div>
-  <div class="plot" id="plot-2"></div>
-</div>
-  </div>
-</div>
+  
 </div>
 <script>
 const PERIODS = ["2020", "2021", "2022", "2023", "2024", "2025", "2026.3Q누적"];
-const CARDS = [{"title": "DX 부문 (조원)", "tabs": [{"label": "Rev", "values": [14.77, 16.51, 18.25, 17.0, 17.49, 18.8, 10.72], "unit": "조원", "color": "#e07a5f"}, {"label": "비중", "values": [62.4, 59.0, 60.4, 65.7, 58.1, 56.3, 24.7], "unit": "%", "color": "#94a3b8"}, {"label": "OP", "values": [1.5, 2.27, 1.27, 1.44, 1.24, 1.29, -0.88], "unit": "조원", "color": "#f2cc8f"}, {"label": "OPM", "values": [10.2, 13.7, 7.0, 8.5, 7.1, 6.8, -8.2], "unit": "%", "color": "#81b29a"}]}, {"title": "TV, 모니터 등 (조원)", "tabs": [{"label": "Rev", "values": [2.77, 3.15, 3.33, 3.04, 3.09, 3.09, 2.27], "unit": "조원", "color": "#f2cc8f"}, {"label": "비중", "values": [11.7, 11.3, 11.0, 11.7, 10.3, 9.3, 5.2], "unit": "%", "color": "#94a3b8"}]}, {"title": "스마트폰 등 (조원)", "tabs": [{"label": "Rev", "values": [9.6, 10.47, 11.54, 10.86, 11.44, 12.65, 10.71], "unit": "조원", "color": "#60a5fa"}, {"label": "비중", "values": [40.5, 37.4, 38.2, 42.0, 38.0, 37.9, 24.7], "unit": "%", "color": "#94a3b8"}]}];
+const CARDS = [{"title": "DX 부문 (조원)", "tabs": [{"label": "Rev", "values": [null, 165.12, 172.47, 169.99, 174.89, 187.97, 107.19], "unit": "조원", "color": "#e07a5f"}, {"label": "비중", "values": [null, 59.1, 57.1, 65.7, 58.1, 56.3, 24.7], "unit": "%", "color": "#94a3b8"}, {"label": "OP", "values": [null, 17.29, 3.46, 14.38, 12.44, 12.85, -8.8], "unit": "조원", "color": "#f2cc8f"}, {"label": "OPM", "values": [null, 10.5, 2.0, 8.5, 7.1, 6.8, -8.2], "unit": "%", "color": "#81b29a"}]}];
 const X_IDX = PERIODS.map((_, i) => i);
 
 function hexToRgba(hex, alpha) {
