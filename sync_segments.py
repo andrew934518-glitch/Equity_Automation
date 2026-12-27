@@ -162,7 +162,7 @@ def resolve_gemini_model() -> str:
 
 
 # ---------------------------------------------------------------------------
-# 1. 공시 원문 추출 (KR OpenDART / US SEC EDGAR)
+# 1. 공시 원문 추출 (KR OpenDART / US SEC EDGAR — 5개년 사업보고서 포함)
 # ---------------------------------------------------------------------------
 def html_to_structured_text(raw_html: str) -> str:
     txt = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", raw_html)
@@ -178,7 +178,7 @@ def html_to_structured_text(raw_html: str) -> str:
     return txt.strip()
 
 
-def slice_relevant_windows(full_text: str, keywords: list[str], window: int = 14000, max_total: int = 65000) -> str:
+def slice_relevant_windows(full_text: str, keywords: list[str], window: int = 12000, max_total: int = 32000) -> str:
     chunks = []
     seen_ranges: list[tuple[int, int]] = []
     lower_txt = full_text.lower()
@@ -227,7 +227,7 @@ def fetch_dart_document_text(rcept_no: str) -> str:
 
 
 def collect_kr_filing_context(corp_code: str) -> tuple[str, str]:
-    bgn_de = (datetime.now(KST) - timedelta(days=730)).strftime("%Y%m%d")
+    bgn_de = (datetime.now(KST) - timedelta(days=1900)).strftime("%Y%m%d")
     url = "https://opendart.fss.or.kr/api/list.json"
     selected: list[dict] = []
 
@@ -239,7 +239,7 @@ def collect_kr_filing_context(corp_code: str) -> tuple[str, str]:
                 "corp_code": corp_code.zfill(8),
                 "bgn_de": bgn_de,
                 "pblntf_ty": pblntf_ty,
-                "page_count": 30,
+                "page_count": 60,
             },
             timeout=30,
         )
@@ -248,15 +248,19 @@ def collect_kr_filing_context(corp_code: str) -> tuple[str, str]:
             continue
         items = data.get("list", [])
         if pblntf_ty == "A":
-            annual = next((x for x in items if "사업보고서" in x.get("report_nm", "")), None)
+            annuals = [x for x in items if "사업보고서" in x.get("report_nm", "")]
             interim = next(
                 (x for x in items if any(k in x.get("report_nm", "") for k in ("분기보고서", "반기보고서"))),
                 None,
             )
-            if interim and (not annual or interim["rcept_dt"] > annual["rcept_dt"]):
+            if interim and (not annuals or interim["rcept_dt"] > annuals[0]["rcept_dt"]):
                 selected.append(interim)
-            if annual:
-                selected.append(annual)
+            if len(annuals) >= 1:
+                selected.append(annuals[0])
+            if len(annuals) >= 3:
+                selected.append(annuals[2])
+            elif len(annuals) == 2:
+                selected.append(annuals[1])
         elif not selected:
             ipo = next((x for x in items if "증권신고서" in x.get("report_nm", "")), None)
             if ipo:
@@ -270,16 +274,16 @@ def collect_kr_filing_context(corp_code: str) -> tuple[str, str]:
         "매출 및 수주상황", "연결손익계산서", "사업의 개요",
     ]
     parts, labels = [], []
-    for item in selected[:2]:
+    for item in selected[:3]:
         rno, rnm, rdt = item["rcept_no"], item["report_nm"], item["rcept_dt"]
         labels.append(f"{rnm}({rdt})")
         print(f"  -> Downloading DART {rnm} ({rno})...")
         txt = fetch_dart_document_text(rno)
-        sliced = slice_relevant_windows(txt, keywords, window=14000, max_total=45000)
+        sliced = slice_relevant_windows(txt, keywords, window=12000, max_total=32000)
         parts.append(f"=== DART 공시: {rnm} ({rdt}) ===\n{sliced}")
         time.sleep(0.2)
 
-    return "\n\n".join(parts)[:80000], ", ".join(labels)
+    return "\n\n".join(parts)[:92000], ", ".join(labels)
 
 
 def collect_us_filing_context(cik: str) -> tuple[str, str]:
@@ -288,25 +292,29 @@ def collect_us_filing_context(cik: str) -> tuple[str, str]:
     url = f"https://data.sec.gov/submissions/CIK{cik10}.json"
     recent = requests.get(url, headers=SEC_HEADERS, timeout=30).json()["filings"]["recent"]
 
-    annual = quarterly = None
+    annuals = []
+    quarterly = None
     for form, dt, acc, doc in zip(
         recent.get("form", []),
         recent.get("filingDate", []),
         recent.get("accessionNumber", []),
         recent.get("primaryDocument", []),
     ):
-        if form in ("10-K", "20-F") and annual is None:
-            annual = (form, dt, acc, doc)
+        if form in ("10-K", "20-F"):
+            annuals.append((form, dt, acc, doc))
         elif form == "10-Q" and quarterly is None:
             quarterly = (form, dt, acc, doc)
-        if annual and quarterly:
-            break
 
     chosen = []
-    if quarterly and (not annual or quarterly[1] > annual[1]):
+    if quarterly and (not annuals or quarterly[1] > annuals[0][1]):
         chosen.append(quarterly)
-    if annual:
-        chosen.append(annual)
+    if len(annuals) >= 1:
+        chosen.append(annuals[0])
+    if len(annuals) >= 3:
+        chosen.append(annuals[2])
+    elif len(annuals) == 2:
+        chosen.append(annuals[1])
+
     if not chosen:
         raise RuntimeError(f"No SEC 10-K/10-Q/20-F found for CIK {cik10}")
 
@@ -315,17 +323,17 @@ def collect_us_filing_context(cik: str) -> tuple[str, str]:
         "revenue by", "item 1. business", "operating segments",
     ]
     parts, labels = [], []
-    for form, dt, acc, doc in chosen[:2]:
+    for form, dt, acc, doc in chosen[:3]:
         doc_url = f"https://www.sec.gov/Archives/edgar/data/{cik_int}/{acc.replace('-', '')}/{doc}"
         print(f"  -> Downloading SEC {form} ({dt})...")
         html = requests.get(doc_url, headers=SEC_HEADERS, timeout=45).text
         txt = html_to_structured_text(html)
-        sliced = slice_relevant_windows(txt, keywords, window=14000, max_total=45000)
+        sliced = slice_relevant_windows(txt, keywords, window=12000, max_total=32000)
         parts.append(f"=== SEC Filing: {form} ({dt}) ===\n{sliced}")
         labels.append(f"{form}({dt})")
         time.sleep(0.2)
 
-    return "\n\n".join(parts)[:80000], ", ".join(labels)
+    return "\n\n".join(parts)[:92000], ", ".join(labels)
 
 
 def fetch_company_financials_5y(fin_db_id: str, company_page_id: str, currency: str) -> list[dict]:
@@ -376,7 +384,7 @@ def extract_segments_with_gemini(
 - 전사 연간 실적 기준표 (단위: {unit_target}, 교차검증용): {anchor_str}
 
 [추출 규칙]
-1. 기간(periods)은 공시 원문에 부문별 수치가 실제로 기재된 최근 3~5개 기간(예: ["2023", "2024", "2025", "2026.3Q누적"])으로 구성하라.
+1. 기간(periods)은 공시 원문에 수치가 기재된 최근 4~5개 연간 기간 + 최신 분기/반기 누적 기간(예: ["2022", "2023", "2024", "2025", "2026.3Q누적"])으로 구성하라.
 2. 전사(total)의 매출과 영업이익(op) 모두 최신 분기/반기 누적 기간까지 공시 원문에서 빠짐없이 찾아 채워라.
 3. **절대 추정하거나 직전 연도 숫자를 복사하지 말라.** 공시에 없는 기간의 부문 수치는 반드시 null로 표기하라.
 4. 대분류 사업부(segments)는 공시 기준 2~4개로 정리하라.
@@ -391,28 +399,28 @@ def extract_segments_with_gemini(
 {{
   "unit": "{unit_target}",
   "business_summary": "1. 동사의 사업구조는 ... 로 구성된다.",
-  "periods": ["2023", "2024", "2025", "2026.3Q누적"],
+  "periods": ["2022", "2023", "2024", "2025", "2026.3Q누적"],
   "total": {{
-    "revenue": [100.0, 120.0, 150.0, 130.0],
-    "op": [10.0, 15.0, 22.0, 19.0]
+    "revenue": [100.0, 110.0, 120.0, 150.0, 130.0],
+    "op": [10.0, 8.0, 15.0, 22.0, 19.0]
   }},
   "segments": [
     {{
       "name": "대분류 사업부명",
-      "revenue": [60.0, 75.0, 95.0, 80.0],
-      "op": [null, null, null, null],
+      "revenue": [55.0, 60.0, 75.0, 95.0, 80.0],
+      "op": [null, null, null, null, null],
       "bullets": ["핵심 특성 1", "핵심 특성 2"],
       "sub_segments": [
         {{
           "name": "세부 항목 1",
-          "revenue": [40.0, 50.0, 65.0, 55.0],
-          "op": [null, null, null, null],
+          "revenue": [35.0, 40.0, 50.0, 65.0, 55.0],
+          "op": [null, null, null, null, null],
           "bullets": ["세부 설명 1", "세부 설명 2"]
         }},
         {{
           "name": "세부 항목 2",
-          "revenue": [20.0, 25.0, 30.0, 25.0],
-          "op": [null, null, null, null],
+          "revenue": [20.0, 20.0, 25.0, 30.0, 25.0],
+          "op": [null, null, null, null, null],
           "bullets": ["세부 설명 1", "세부 설명 2"]
         }}
       ]
