@@ -356,7 +356,7 @@ def fetch_company_financials_5y(fin_db_id: str, company_page_id: str, currency: 
 
 
 # ---------------------------------------------------------------------------
-# 2. Gemini 구조화 추출 + Python 수치 검증
+# 2. Gemini 구조화 추출 (503/429 자동 재시도 & 모델 우회) + Python 수치 검증
 # ---------------------------------------------------------------------------
 def extract_segments_with_gemini(
     company: str,
@@ -424,17 +424,43 @@ def extract_segments_with_gemini(
 [공시 원문 발췌]
 {filing_text}
 """
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
     body = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
     }
-    resp = requests.post(url, json=body, timeout=120)
-    if resp.status_code >= 400:
-        raise RuntimeError(f"Gemini API {resp.status_code}: {resp.text[:400]}")
-    txt = resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
-    txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt, flags=re.IGNORECASE)
-    return json.loads(txt)
+
+    fallback_models: list[str] = []
+    for m in (model_name, "gemini-3.5-flash-lite", "gemini-3-flash", "gemini-flash-latest"):
+        if m and m not in fallback_models:
+            fallback_models.append(m)
+
+    last_err = ""
+    for m in fallback_models:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent?key={GEMINI_API_KEY}"
+        for attempt in range(3):
+            try:
+                resp = requests.post(url, json=body, timeout=120)
+            except requests.exceptions.RequestException as e:
+                last_err = f"{m} network error: {e}"
+                print(f"  -> [RETRY] {last_err}")
+                time.sleep(6 * (attempt + 1))
+                continue
+
+            if resp.status_code == 200:
+                txt = resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+                txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt, flags=re.IGNORECASE)
+                return json.loads(txt)
+
+            last_err = f"{m} HTTP {resp.status_code}: {resp.text[:250]}"
+            if resp.status_code in (429, 500, 502, 503, 504):
+                wait_sec = 8 * (attempt + 1)
+                print(f"  -> [BUSY] {m} returned {resp.status_code}, retry in {wait_sec}s...")
+                time.sleep(wait_sec)
+                continue
+            print(f"  -> [FALLBACK] {m} returned {resp.status_code}, switching model...")
+            break
+
+    raise RuntimeError(f"All Gemini models failed. Last error: {last_err}")
 
 
 def normalize_and_validate(data: dict) -> tuple[dict, str]:
@@ -472,7 +498,6 @@ def normalize_and_validate(data: dict) -> tuple[dict, str]:
             sub["revenue"] = pad(sub.get("revenue"))
             sub["op"] = pad(sub.get("op"))
 
-        # 대분류와 거의 동일한 단일 하위 항목(예: SDC -> 디스플레이 패널) 자동 중복 제거
         if len(subs) == 1:
             sub_vals = [v for v in subs[0]["revenue"] if v is not None]
             par_vals = [v for v in seg["revenue"] if v is not None]
@@ -614,7 +639,6 @@ def card_markup(card_idx: int, card: dict, extra_cls: str = "") -> str:
 
 
 def render_overview_html(cards: list[dict], periods: list[str], out_path: Path, ts_ver: str) -> None:
-    """전사 매출 | 전사 영업이익 2단 전용 HTML (스크롤 없음)"""
     cards_json = json.dumps(cards, ensure_ascii=False)
     periods_json = json.dumps(periods, ensure_ascii=False)
     body_html = "".join(card_markup(i, c) for i, c in enumerate(cards))
@@ -675,11 +699,6 @@ def render_segment_hierarchy_html(
     out_path: Path,
     ts_ver: str,
 ) -> None:
-    """
-    단일 사업부문 전용 HTML (스크롤 없음):
-    - 하위 사업부문 없음: 대분류 풀폭 차트 1개
-    - 하위 사업부문 있음: 상단 대분류 풀폭 차트 + 하단 종속 트리 라인 아래 2~3단 하위 사업부문 차트
-    """
     all_cards = [parent_card] + child_cards
     cards_json = json.dumps(all_cards, ensure_ascii=False)
     periods_json = json.dumps(periods, ensure_ascii=False)
@@ -951,7 +970,6 @@ def build_company_artifacts(
 
     probe_urls: list[str] = []
 
-    # 1) 전사 2단 차트 HTML (매출 | 영업이익·OPM)
     op_tabs = [{"label": "OP", "values": data["total"]["op"], "unit": unit, "color": "#f2cc8f"}]
     if any(v is not None for v in data["total"]["opm"]):
         op_tabs.append({"label": "OPM", "values": data["total"]["opm"], "unit": "%", "color": "#81b29a"})
@@ -978,7 +996,6 @@ def build_company_artifacts(
         b_embed(overview_url),
     ]
 
-    # 2) 사업부문 1, 2, 3... 각각 독립 섹션 + (대분류 상단 + 하위 종속 하단) 전용 HTML 임베드 1장
     for idx, seg in enumerate(data.get("segments", []) or []):
         col = palette[idx % len(palette)]
         p_tabs = [
@@ -1012,7 +1029,6 @@ def build_company_artifacts(
         for b_txt in (seg.get("bullets") or [])[:4]:
             blocks.append(b_bullet(b_txt))
 
-        # 하위 사업부문 해설을 노션 2~3단 컬럼으로 바로 아래 배치 (직접 수정·하이라이트 가능)
         if len(subs) >= 2:
             sub_cols = []
             for sub in subs:
