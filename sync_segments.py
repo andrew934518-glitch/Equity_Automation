@@ -496,95 +496,150 @@ def collect_us_filing_context(cik: str, start_year: int = 2020) -> tuple[str, st
 
 
 def fetch_naver_consensus(ticker: str) -> dict:
-    """네이버 증권 주요재무정보(cop_analysis)에서 연간 + 분기 실적/컨센서스를 함께 파싱."""
-    res = {"annual": {}, "quarterly": {}, "source": "Naver Finance"}
+    """네이버 증권(모바일 API + PC cop_analysis)에서 연간 + 분기 실적/컨센서스를 함께 파싱."""
+    res = {"annual": {}, "quarterly": {}, "target_price": None, "source": "Naver Finance"}
     code = re.sub(r"\D", "", ticker).zfill(6)
-    if not code or BeautifulSoup is None:
+    if not code:
         return res
+
+    # 1) Naver Mobile API: integration (목표주가)
     try:
-        url = f"https://finance.naver.com/item/main.naver?code={code}"
-        r = requests.get(url, headers=WEB_HEADERS, timeout=20)
-        if r.status_code != 200:
-            return res
-        soup = BeautifulSoup(r.content, "html.parser")
-        tbl = (
-            soup.select_one("div.section.cop_analysis table.tb_type1")
-            or soup.select_one("table.tb_type1.tb_num.tb_type1_ifrs")
-            or soup.select_one("div.section.cop_analysis table")
+        r_int = requests.get(
+            f"https://m.stock.naver.com/api/stock/{code}/integration",
+            headers={**WEB_HEADERS, "Referer": f"https://m.stock.naver.com/domestic/stock/{code}/total"},
+            timeout=12,
         )
-        if not tbl:
-            return res
-
-        thead_rows = tbl.select("thead tr")
-        if len(thead_rows) < 2:
-            return res
-
-        # 1행에서 연간/분기 colspan 파악
-        top_ths = thead_rows[0].find_all("th")
-        n_ann = 4
-        for th in top_ths:
-            t = th.get_text(" ", strip=True)
-            if "연간" in t:
-                n_ann = int(th.get("colspan", 4))
-                break
-
-        col_ths = thead_rows[1].find_all("th")
-        cols: list[dict] = []
-        for idx, th in enumerate(col_ths):
-            raw_lbl = th.get_text(" ", strip=True)
-            m = re.search(r"(20\d{2})\.(\d{2})", raw_lbl)
-            if not m:
-                cols.append({"kind": "skip"})
-                continue
-            yr, mo = int(m.group(1)), int(m.group(2))
-            is_est = "(E)" in raw_lbl.upper()
-            if idx < n_ann:
-                cols.append({"kind": "annual", "key": str(yr), "year": yr, "is_est": is_est})
-            else:
-                q_num = max(1, min(4, (mo - 1) // 3 + 1))
-                q_key = f"{str(yr)[2:]}.{q_num}Q"
-                cols.append({"kind": "quarterly", "key": q_key, "year": yr, "q": q_num, "is_est": is_est})
-
-        metric_map = {
-            "매출액": "rev_eok",
-            "영업이익": "op_eok",
-            "당기순이익": "ni_eok",
-            "지배주주순이익": "ctrl_ni_eok",
-            "EPS(원)": "eps",
-            "BPS(원)": "bps",
-        }
-        for tr in tbl.select("tbody tr"):
-            th = tr.find("th")
-            if not th:
-                continue
-            row_title = re.sub(r"\s+", "", th.get_text(strip=True))
-            field = None
-            for k, v in metric_map.items():
-                if row_title == k or row_title.startswith(k):
-                    field = v
-                    break
-            if not field:
-                continue
-            tds = tr.find_all("td")
-            for c_info, td in zip(cols, tds):
-                if c_info["kind"] == "skip":
-                    continue
-                val = safe_float(td.get_text(strip=True))
-                if val is None:
-                    continue
-                bucket = res[c_info["kind"]].setdefault(
-                    c_info["key"], {"is_est": c_info["is_est"], "year": c_info["year"]}
-                )
-                if "q" in c_info:
-                    bucket["q"] = c_info["q"]
-                bucket[field] = val
-
-        print(
-            f"  -> [NAVER CONS] annual={list(res['annual'].keys())} | "
-            f"quarterly={list(res['quarterly'].keys())}"
-        )
+        if r_int.status_code == 200:
+            cinfo = r_int.json().get("consensusInfo") or {}
+            tp_v = safe_float(cinfo.get("priceTargetMean"))
+            if tp_v and tp_v > 0:
+                res["target_price"] = tp_v
     except Exception as e:
-        print(f"  -> [WARN] Naver consensus parse skipped for {ticker}: {e}")
+        print(f"  -> [WARN] Naver integration skipped for {code}: {e}")
+
+    # 2) Naver Mobile API: annual & quarter finance tables
+    metric_map = {
+        "매출액": "rev_eok",
+        "영업이익": "op_eok",
+        "당기순이익": "ni_eok",
+        "지배주주순이익": "ctrl_ni_eok",
+        "당기순이익(지배)": "ctrl_ni_eok",
+        "EPS(원)": "eps",
+        "EPS": "eps",
+        "BPS(원)": "bps",
+        "BPS": "bps",
+    }
+    for api_kind, bucket_key in (("annual", "annual"), ("quarter", "quarterly")):
+        try:
+            r_fin = requests.get(
+                f"https://m.stock.naver.com/api/stock/{code}/finance/{api_kind}",
+                headers={**WEB_HEADERS, "Referer": f"https://m.stock.naver.com/domestic/stock/{code}/finance/{api_kind}"},
+                timeout=12,
+            )
+            if r_fin.status_code != 200:
+                continue
+            finfo = r_fin.json().get("financeInfo") or {}
+            titles = finfo.get("trTitleList") or []
+            col_specs = []
+            for t in titles:
+                t_str = str(t.get("title", ""))
+                m = re.search(r"(20\d{2})\.(\d{2})", t_str)
+                if not m:
+                    continue
+                yr, mo = int(m.group(1)), int(m.group(2))
+                is_est = str(t.get("isConsensus", "")).upper() == "Y" or "(E)" in t_str.upper()
+                ckey = str(t.get("key", ""))
+                if bucket_key == "annual":
+                    col_specs.append((ckey, str(yr), yr, None, is_est))
+                else:
+                    qn = max(1, min(4, (mo - 1) // 3 + 1))
+                    col_specs.append((ckey, f"{str(yr)[2:]}.{qn}Q", yr, qn, is_est))
+            for row in finfo.get("rowList") or []:
+                row_title = re.sub(r"\s+", "", str(row.get("title", "")))
+                field = None
+                for k, v in metric_map.items():
+                    if row_title == k or row_title.startswith(k):
+                        field = v
+                        break
+                if not field:
+                    continue
+                cols_map = row.get("columns") or {}
+                for ckey, dkey, yr, qn, is_est in col_specs:
+                    val = safe_float((cols_map.get(ckey) or {}).get("value"))
+                    if val is None:
+                        continue
+                    b = res[bucket_key].setdefault(dkey, {"is_est": is_est, "year": yr})
+                    if qn is not None:
+                        b["q"] = qn
+                    b[field] = val
+        except Exception as e:
+            print(f"  -> [WARN] Naver mobile {api_kind} skipped for {code}: {e}")
+
+    # 3) Naver PC cop_analysis 보강 (연간/분기 누락분 채우기)
+    if BeautifulSoup is not None:
+        try:
+            url = f"https://finance.naver.com/item/main.naver?code={code}"
+            r = requests.get(url, headers=WEB_HEADERS, timeout=20)
+            if r.status_code == 200:
+                soup = BeautifulSoup(r.content, "html.parser")
+                tbl = (
+                    soup.select_one("div.section.cop_analysis table.tb_type1")
+                    or soup.select_one("table.tb_type1.tb_num.tb_type1_ifrs")
+                    or soup.select_one("div.section.cop_analysis table")
+                )
+                if tbl:
+                    thead_rows = tbl.select("thead tr")
+                    if len(thead_rows) >= 2:
+                        n_ann = 4
+                        for th in thead_rows[0].find_all("th"):
+                            if "연간" in th.get_text(" ", strip=True):
+                                n_ann = int(th.get("colspan", 4))
+                                break
+                        cols = []
+                        for idx, th in enumerate(thead_rows[1].find_all("th")):
+                            raw_lbl = th.get_text(" ", strip=True)
+                            m = re.search(r"(20\d{2})\.(\d{2})", raw_lbl)
+                            if not m:
+                                cols.append({"kind": "skip"})
+                                continue
+                            yr, mo = int(m.group(1)), int(m.group(2))
+                            is_est = "(E)" in raw_lbl.upper()
+                            if idx < n_ann:
+                                cols.append({"kind": "annual", "key": str(yr), "year": yr, "is_est": is_est})
+                            else:
+                                qn = max(1, min(4, (mo - 1) // 3 + 1))
+                                cols.append({"kind": "quarterly", "key": f"{str(yr)[2:]}.{qn}Q", "year": yr, "q": qn, "is_est": is_est})
+                        for tr in tbl.select("tbody tr"):
+                            th = tr.find("th")
+                            if not th:
+                                continue
+                            row_title = re.sub(r"\s+", "", th.get_text(strip=True))
+                            field = None
+                            for k, v in metric_map.items():
+                                if row_title == k or row_title.startswith(k):
+                                    field = v
+                                    break
+                            if not field:
+                                continue
+                            for c_info, td in zip(cols, tr.find_all("td")):
+                                if c_info["kind"] == "skip":
+                                    continue
+                                val = safe_float(td.get_text(strip=True))
+                                if val is None:
+                                    continue
+                                bucket = res[c_info["kind"]].setdefault(
+                                    c_info["key"], {"is_est": c_info["is_est"], "year": c_info["year"]}
+                                )
+                                if "q" in c_info:
+                                    bucket["q"] = c_info["q"]
+                                bucket.setdefault(field, val)
+        except Exception as e:
+            print(f"  -> [WARN] Naver PC parse skipped for {code}: {e}")
+
+    print(
+        f"  -> [NAVER CONS] TP={res['target_price']} | annual={sorted(res['annual'].keys())} | "
+        f"quarterly={sorted(res['quarterly'].keys())}"
+    )
     return res
 
 
@@ -957,6 +1012,31 @@ def normalize_and_validate(data: dict, fin_hist: dict, currency: str, start_year
         scale_all_numbers(data, 1.0 / 1000.0)
         data["unit"] = "$B"
 
+    # 2.5) 단일 연도 10배 자릿수 오타 보정 (예: Harman 2021년 94.2조 vs 타 연도 14~16조)
+    def fix_isolated_10x(arr: list):
+        valid_pts = [(idx, v) for idx, v in enumerate(arr) if v is not None and v > 0]
+        if len(valid_pts) < 3:
+            return
+        vals_only = [v for _, v in valid_pts]
+        med = statistics.median(vals_only)
+        if med <= 0:
+            return
+        for pos, (idx, v) in enumerate(valid_pts):
+            neighbors = []
+            if pos > 0:
+                neighbors.append(valid_pts[pos - 1][1])
+            if pos + 1 < len(valid_pts):
+                neighbors.append(valid_pts[pos + 1][1])
+            ref = max(neighbors) if neighbors else med
+            if ref > 0 and v >= ref * 4.5 and 0.45 * med <= (v / 10.0) <= 1.8 * med:
+                print(f"  -> [CELL SCALE FIX] Isolated 10x typo at idx={idx}: {v} -> {round(v / 10.0, 2)}")
+                arr[idx] = round(v / 10.0, 2)
+
+    for seg in segs:
+        fix_isolated_10x(seg["revenue"])
+        for sub in seg.get("sub_segments") or []:
+            fix_isolated_10x(sub["revenue"])
+
     # 3) 타 사업부 중복 종속 제거
     dedupe_cross_segment_subs(segs)
 
@@ -1003,7 +1083,7 @@ def normalize_and_validate(data: dict, fin_hist: dict, currency: str, start_year
 # ---------------------------------------------------------------------------
 # 3-1. 전사 2단 & 사업부 계층 차트 HTML 생성 (100vh 유동 맞춤, 스크롤바 0%)
 # ---------------------------------------------------------------------------
-COMMON_CHART_JS = """
+COMMON_CHART_JS = r"""
 function hexToRgba(hex, alpha) {
   const h = (hex || '#60a5fa').replace('#', '');
   return `rgba(${parseInt(h.substring(0,2),16)||96},${parseInt(h.substring(2,4),16)||165},${parseInt(h.substring(4,6),16)||250},${alpha})`;
@@ -1349,7 +1429,7 @@ def build_forecast_payload(
     cons_eps_fy1 = get_num(company_props, "Cons_EPS_FY1")
     cons_eps_fy2 = get_num(company_props, "Cons_EPS_FY2")
     cons_rev_g = get_num(company_props, "Cons_Rev_Growth")
-    cons_tp = get_num(company_props, "Cons_TP")
+    cons_tp = naver_cons.get("target_price") or get_num(company_props, "Cons_TP")
     fwd_per = get_num(company_props, "Fwd_PER")
     bps_cur = get_num(company_props, "My_BPS_FY1") or (fin_hist["annual"][-1].get("bps") if fin_hist["annual"] else None)
 
@@ -1472,7 +1552,7 @@ def build_forecast_payload(
     }
 
 
-FORECAST_HTML_TEMPLATE = """<!doctype html>
+FORECAST_HTML_TEMPLATE = r"""<!doctype html>
 <!-- ver:__TS_VER__ -->
 <html lang="ko">
 <head>
@@ -2365,8 +2445,14 @@ function refreshAll() {
   renderConsTable();
 }
 
-syncControlsFromState();
-refreshAll();
+try {
+  syncControlsFromState();
+  refreshAll();
+} catch (err) {
+  console.error(err);
+  const el = document.getElementById('hdr-title');
+  if (el) el.textContent = '시뮬레이터 초기화 오류: ' + (err && err.message ? err.message : String(err));
+}
 window.addEventListener('resize', () => {
   Plotly.Plots.resize('plot-rev');
   Plotly.Plots.resize('plot-prof');
