@@ -1,0 +1,928 @@
+<!doctype html>
+<!-- ver:20261228160730 -->
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; min-height: 100%; overflow-x: hidden;
+    background: #191919; color: #e5e7eb;
+    font-family: Inter, -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Malgun Gothic', sans-serif;
+  }
+  .wrap { display: flex; flex-direction: column; gap: 10px; padding: 10px 12px 14px 12px; width: 100%; }
+  .topbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding-bottom: 6px; border-bottom: 1px solid #2b2b2b; }
+  .tb-left { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+  .tb-title { font-size: 14px; font-weight: 700; color: #f8fafc; }
+  .tb-sub { font-size: 11px; color: #9ca3af; }
+  .tb-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .seg-switch { display: inline-flex; background: #141414; border: 1px solid #374151; border-radius: 7px; padding: 2px; gap: 2px; }
+  .mode-btn { background: transparent; color: #9ca3af; border: none; border-radius: 5px; padding: 4px 11px; font-size: 11.5px; font-weight: 700; cursor: pointer; }
+  .mode-btn.active.cons { background: #064e3b; color: #6ee7b7; }
+  .mode-btn.active.cust { background: #1e3a5f; color: #93c5fd; }
+  .sub-switch { display: inline-flex; background: #141414; border: 1px solid #374151; border-radius: 6px; padding: 2px; gap: 2px; }
+  .sub-btn { background: transparent; color: #9ca3af; border: none; border-radius: 4px; padding: 3px 9px; font-size: 11px; font-weight: 600; cursor: pointer; }
+  .sub-btn.active { background: #334155; color: #f8fafc; }
+  .btn { background: #262626; color: #d1d5db; border: 1px solid #374151; border-radius: 6px; padding: 4px 9px; font-size: 11px; font-weight: 600; cursor: pointer; }
+  .btn:hover { background: #303030; color: #fff; border-color: #6b7280; }
+  .btn.accent { background: #132a23; color: #6ee7b7; border-color: #10b981; }
+  .btn.accent:hover { background: #065f46; color: #fff; }
+  .btn.copy { background: #1e3a5f; color: #dbeafe; border-color: #3b82f6; }
+  .btn.copy:hover { background: #2563eb; color: #fff; }
+  .btn.warn { background: #3b2a14; color: #fcd34d; border-color: #d97706; }
+  .hidden { display: none !important; }
+  .kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 9px; }
+  @media (max-width: 720px) { .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .kpi { background: #1e1e1e; border: 1px solid #2b2b2b; border-radius: 9px; padding: 8px 11px; display: flex; flex-direction: column; gap: 2px; }
+  .kpi-lbl { font-size: 10.5px; color: #9ca3af; font-weight: 600; }
+  .kpi-val { font-size: 15.5px; font-weight: 700; color: #f8fafc; }
+  .kpi-sub { font-size: 10.5px; color: #9ca3af; }
+  .pos { color: #34d399; font-weight: 600; } .neg { color: #f87171; font-weight: 600; }
+  .mint { color: #6ee7b7; font-weight: 600; } .sky { color: #93c5fd; font-weight: 600; } .amber { color: #fbbf24; font-weight: 600; }
+  .charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
+  @media (max-width: 720px) { .charts { grid-template-columns: 1fr; } }
+  .card { background: #1e1e1e; border: 1px solid #2b2b2b; border-radius: 9px; padding: 9px 11px 6px 11px; display: flex; flex-direction: column; }
+  .card-hdr { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 3px; flex-wrap: wrap; }
+  .card-title { font-size: 12.5px; font-weight: 700; color: #f3f4f6; }
+  .tabs { display: flex; gap: 4px; align-items: center; }
+  .tab-btn { background: #262626; color: #9ca3af; border: 1px solid #374151; border-radius: 5px; padding: 2px 8px; font-size: 10.5px; font-weight: 600; cursor: pointer; }
+  .tab-btn.active { background: #334155; color: #f8fafc; border-color: #60a5fa; }
+  .plot { width: 100%; height: 198px; }
+  .panel { background: #1e1e1e; border: 1px solid #2b2b2b; border-radius: 9px; padding: 10px 12px; display: flex; flex-direction: column; gap: 9px; }
+  .ctrl-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; font-size: 11px; color: #d1d5db; padding-bottom: 8px; border-bottom: 1px solid #2b2b2b; }
+  .ctrl-item { display: inline-flex; align-items: center; gap: 5px; }
+  .ctrl-item select, .ctrl-item input {
+    background: #141414; color: #f3f4f6; border: 1px solid #374151; border-radius: 5px;
+    padding: 3px 6px; font-size: 11px; font-weight: 600;
+  }
+  .ctrl-item input { width: 58px; text-align: right; }
+  .slot-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+  .slot-groups { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+  .slot-sep { color: #4b5563; font-weight: 700; margin: 0 2px; }
+  .slot-btn {
+    background: #232323; color: #9ca3af; border: 1px solid #374151; border-radius: 6px;
+    padding: 3px 8px; font-size: 11px; font-weight: 600; cursor: pointer;
+  }
+  .slot-btn.locked { background: #1a1d24; color: #94a3b8; border-style: dashed; }
+  .slot-btn.fy3 { border-color: #6d28d9; color: #c4b5fd; }
+  .slot-btn.active { background: #1e3a5f; color: #f8fafc; border-color: #60a5fa; border-style: solid; }
+  .rollup-bar {
+    display: flex; flex-wrap: wrap; gap: 12px; align-items: center; font-size: 11px;
+    background: #161616; border: 1px solid #2b2b2b; border-radius: 7px; padding: 6px 10px; color: #cbd5e1;
+  }
+  .table-wrap { width: 100%; overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+  th, td { padding: 6px 7px; border-bottom: 1px solid #2a2a2a; text-align: right; white-space: nowrap; }
+  th { color: #9ca3af; font-weight: 600; font-size: 10.5px; background: #181818; }
+  th:first-child, td:first-child { text-align: left; }
+  tr.tot-row td { font-weight: 700; background: #171d26; color: #f8fafc; border-top: 1px solid #3b82f6; }
+  .seg-name { font-weight: 700; color: #f3f4f6; }
+  .seg-hint { font-size: 10px; color: #9ca3af; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .num-in {
+    width: 72px; background: #141414; color: #f8fafc; border: 1px solid #3f3f46; border-radius: 5px;
+    padding: 3px 6px; font-size: 11.5px; font-weight: 600; text-align: right;
+  }
+  .num-in:focus { outline: none; border-color: #60a5fa; background: #111827; }
+  .num-in:disabled { opacity: 0.55; cursor: not-allowed; background: #1c1c1c; }
+  .drv-in { width: 58px; }
+  .drv-lbl { display: block; font-size: 9.5px; color: #93c5fd; margin-bottom: 2px; font-weight: 500; }
+  .badge { display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 10px; font-weight: 700; }
+  .b-lock { background: #27272a; color: #cbd5e1; }
+  .b-est { background: #1e3a5f; color: #93c5fd; }
+  .toast { position: fixed; bottom: 14px; right: 14px; background: #065f46; color: #ecfdf5; border: 1px solid #10b981; border-radius: 7px; padding: 7px 12px; font-size: 11.5px; font-weight: 600; opacity: 0; pointer-events: none; transition: opacity 0.2s; }
+  .toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <div class="tb-left">
+      <span class="tb-title" id="hdr-title"></span>
+      <span class="tb-sub" id="hdr-sub"></span>
+    </div>
+    <div class="tb-actions">
+      <div class="seg-switch">
+        <button class="mode-btn cons" id="btn-mode-cons" onclick="setMode('cons')">📊 컨센서스</button>
+        <button class="mode-btn cust active" id="btn-mode-cust" onclick="setMode('cust')">✏️ 커스텀</button>
+      </div>
+      <button class="btn accent" onclick="applyConsensusFill()">⚡ 컨센서스 기준 채우기</button>
+      <button class="btn copy" onclick="copyNotionMarkdown()">📋 노션 표 복사</button>
+      <button class="btn" onclick="resetState()">↺ 초기화</button>
+    </div>
+  </div>
+
+  <div class="kpis" id="kpi-grid"></div>
+
+  <div class="charts">
+    <div class="card">
+      <div class="card-hdr">
+        <span class="card-title" id="left-chart-title">전사 매출 추이 & 추정</span>
+        <div class="sub-switch">
+          <button class="sub-btn active" id="scope-ann-l" onclick="setChartScope('annual')">연간</button>
+          <button class="sub-btn" id="scope-qtr-l" onclick="setChartScope('quarterly')">분기</button>
+        </div>
+      </div>
+      <div class="plot" id="plot-rev"></div>
+    </div>
+    <div class="card">
+      <div class="card-hdr">
+        <span class="card-title" id="right-chart-title">전사 수익성 & EPS 추정</span>
+        <div class="tabs">
+          <button class="tab-btn active" id="rm-op" onclick="setRightMetric('op')">OP</button>
+          <button class="tab-btn" id="rm-opm" onclick="setRightMetric('opm')">OPM</button>
+          <button class="tab-btn" id="rm-eps" onclick="setRightMetric('eps')">EPS</button>
+          <div class="sub-switch" style="margin-left:4px;">
+            <button class="sub-btn active" id="scope-ann-r" onclick="setChartScope('annual')">연간</button>
+            <button class="sub-btn" id="scope-qtr-r" onclick="setChartScope('quarterly')">분기</button>
+          </div>
+        </div>
+      </div>
+      <div class="plot" id="plot-prof"></div>
+    </div>
+  </div>
+
+  <!-- 컨센서스 요약 뷰 -->
+  <div class="panel hidden" id="panel-cons">
+    <div class="card-hdr">
+      <span class="card-title">📊 시장 컨센서스 vs 내 커스텀 합산 비교</span>
+      <span class="tb-sub" id="cons-source-note"></span>
+    </div>
+    <div class="table-wrap" id="cons-table-wrap"></div>
+  </div>
+
+  <!-- 커스텀 분기-연간 입력 뷰 -->
+  <div class="panel" id="panel-cust">
+    <div class="ctrl-row">
+      <div class="ctrl-item"><span>평가방식</span>
+        <select id="in-val-method" onchange="onGlobalChange()">
+          <option value="Fwd PER">Fwd PER</option>
+          <option value="Fwd PBR">Fwd PBR</option>
+          <option value="Fwd PSR">Fwd PSR</option>
+        </select>
+      </div>
+      <div class="ctrl-item"><span>기준연도</span>
+        <select id="in-target-fy" onchange="onGlobalChange()"></select>
+      </div>
+      <div class="ctrl-item"><span>적용배수(x)</span>
+        <input type="number" step="0.1" id="in-mult" onchange="onGlobalChange()">
+      </div>
+      <div class="ctrl-item"><span>유효세율(%)</span>
+        <input type="number" step="0.5" id="in-tax" onchange="onGlobalChange()">
+      </div>
+      <div class="ctrl-item"><span>내부거래조정(%)</span>
+        <input type="number" step="0.5" id="in-elim" onchange="onGlobalChange()">
+      </div>
+      <div style="margin-left:auto; display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+        <div class="sub-switch">
+          <button class="sub-btn active" id="sub-simple" onclick="setCustSub('simple')">⚡ 간편 입력</button>
+          <button class="sub-btn" id="sub-driver" onclick="setCustSub('driver')">🧮 드라이버 계산식 (Q·P·C·F)</button>
+        </div>
+        <div class="sub-switch hidden" id="drv-basis-wrap">
+          <button class="sub-btn active" id="basis-qoq" onclick="setDriverBasis('qoq')">QoQ 기준</button>
+          <button class="sub-btn" id="basis-yoy" onclick="setDriverBasis('yoy')">YoY 기준</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="slot-bar">
+      <div class="slot-groups" id="slot-buttons"></div>
+      <button class="btn" id="btn-unlock-actuals" onclick="toggleUnlockActuals()">🔓 확정치 보정</button>
+    </div>
+
+    <div class="rollup-bar" id="rollup-bar"></div>
+    <div class="table-wrap" id="cust-table-wrap"></div>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+const P = {"name": "Broadcom", "market": "US", "ticker": "AVGO", "currency": "USD", "unit": "$B", "unitMult": 1000000000.0, "price": 398.38, "shares": 4786315789.473684, "bps": 23.51, "taxRate": 16.9, "elimPct": 0.0, "valMethod": "Fwd PER", "defaultMultiple": 25.4, "consTP": 502.07, "baseYear": 2025, "fy1": 2026, "fy2": 2027, "fy3": 2028, "histAnnual": [{"period": "2021", "rev": 27.45, "op": 8.52, "eps": null}, {"period": "2022", "rev": 33.2, "op": 14.22, "eps": 2.4}, {"period": "2023", "rev": 35.82, "op": 16.21, "eps": 2.94}, {"period": "2024", "rev": 51.57, "op": 13.46, "eps": 1.23}, {"period": "2025", "rev": 63.89, "op": 25.48, "eps": 4.83}], "histQuarters": [{"period": "25.1Q", "year": 2025, "q": 1, "rev": 14.92, "op": 6.26, "eps": 1.15, "is_actual": true}, {"period": "25.2Q", "year": 2025, "q": 2, "rev": 15.0, "op": 5.83, "eps": 1.04, "is_actual": true}, {"period": "25.3Q", "year": 2025, "q": 3, "rev": 15.95, "op": 5.89, "eps": 0.87, "is_actual": true}, {"period": "25.4Q", "year": 2025, "q": 4, "rev": 18.02, "op": 7.51, "eps": 1.78, "is_actual": true}, {"period": "26.1Q", "year": 2026, "q": 1, "rev": 19.31, "op": 8.56, "eps": 1.54, "is_actual": true}, {"period": "26.2Q", "year": 2026, "q": 2, "rev": 22.19, "op": 10.79, "eps": 1.95, "is_actual": true}, {"period": "26.3Q", "year": 2026, "q": 3, "rev": 29.59, "op": 15.96, "eps": 2.74, "is_actual": true}], "lockedQKeys": ["26.1Q", "26.2Q", "26.3Q"], "forecastQKeys": ["26.4Q", "27.1Q", "27.2Q", "27.3Q", "27.4Q"], "fy3Key": "2028E", "seasonality": [0.2335, 0.2348, 0.2496, 0.282], "segments": [{"name": "Semiconductor solutions", "base_annual_rev": 36.86, "base_annual_op": 21.23, "default_opm": 57.6, "checkpoint": "맞춤형 AI 가속기 및 네트워킹 제품의 주요 고객사 수요 및 출하 타이밍", "labels": {"q": "반도체 출하량 및 가동률", "p": "AI 제품 및 네트워킹 판가 믹스", "c": "반도체 칩 제조 원가", "f": "연구개발 및 고정비용"}, "fixed_cost_ratio": 0.35}, {"name": "Infrastructure software", "base_annual_rev": 27.03, "base_annual_op": 20.77, "default_opm": 75.0, "checkpoint": "VCF 제품 수요 및 계약 중 해지 조항 제거에 따른 추가 라이선스 인식 추이", "labels": {"q": "소프트웨어 계약 볼륨", "p": "VCF 라이선스 단가 믹스", "c": "서버 및 클라우드 서비스 원가", "f": "소프트웨어 지원 및 고정비용"}, "fixed_cost_ratio": 0.65}], "priorQBaseline": {"25.1Q": {"period": "25.1Q", "locked": false, "split_estimated": true, "actual_tot_rev": 14.92, "actual_tot_op": 6.26, "segments": [{"rev": 8.61, "op": 2.98, "opm": 34.6}, {"rev": 6.31, "op": 3.28, "opm": 52.0}]}, "25.2Q": {"period": "25.2Q", "locked": false, "split_estimated": true, "actual_tot_rev": 15.0, "actual_tot_op": 5.83, "segments": [{"rev": 8.65, "op": 2.72, "opm": 31.4}, {"rev": 6.35, "op": 3.11, "opm": 49.0}]}, "25.3Q": {"period": "25.3Q", "locked": false, "split_estimated": true, "actual_tot_rev": 15.95, "actual_tot_op": 5.89, "segments": [{"rev": 9.2, "op": 2.72, "opm": 29.6}, {"rev": 6.75, "op": 3.17, "opm": 47.0}]}, "25.4Q": {"period": "25.4Q", "locked": false, "split_estimated": true, "actual_tot_rev": 18.02, "actual_tot_op": 7.51, "segments": [{"rev": 10.4, "op": 3.57, "opm": 34.3}, {"rev": 7.62, "op": 3.94, "opm": 51.7}]}}, "lockedQData": {"26.1Q": {"period": "26.1Q", "locked": true, "split_estimated": true, "actual_tot_rev": 19.31, "actual_tot_op": 8.56, "segments": [{"rev": 11.14, "op": 4.12, "opm": 37.0}, {"rev": 8.17, "op": 4.44, "opm": 54.3}]}, "26.2Q": {"period": "26.2Q", "locked": true, "split_estimated": true, "actual_tot_rev": 22.19, "actual_tot_op": 10.79, "segments": [{"rev": 12.8, "op": 5.28, "opm": 41.2}, {"rev": 9.39, "op": 5.51, "opm": 58.7}]}, "26.3Q": {"period": "26.3Q", "locked": true, "split_estimated": true, "actual_tot_rev": 29.59, "actual_tot_op": 15.96, "segments": [{"rev": 17.07, "op": 7.95, "opm": 46.6}, {"rev": 12.52, "op": 8.01, "opm": 64.0}]}}, "initForecastQ": {"26.4Q": [{"rev": 17.07, "opm": 46.6, "q": 0.0, "p": 0.0, "c": 0.0, "f": 0.0, "fixedRatio": 35.0}, {"rev": 12.52, "opm": 64.0, "q": 0.0, "p": 0.0, "c": 0.0, "f": 0.0, "fixedRatio": 65.0}], "27.1Q": [{"rev": 17.07, "opm": 46.6, "q": 0.0, "p": 0.0, "c": 0.0, "f": 0.0, "fixedRatio": 35.0}, {"rev": 12.52, "opm": 64.0, "q": 0.0, "p": 0.0, "c": 0.0, "f": 0.0, "fixedRatio": 65.0}], "27.2Q": [{"rev": 17.07, "opm": 46.6, "q": 0.0, "p": 0.0, "c": 0.0, "f": 0.0, "fixedRatio": 35.0}, {"rev": 12.52, "opm": 64.0, "q": 0.0, "p": 0.0, "c": 0.0, "f": 0.0, "fixedRatio": 65.0}], "27.3Q": [{"rev": 17.07, "opm": 46.6, "q": 0.0, "p": 0.0, "c": 0.0, "f": 0.0, "fixedRatio": 35.0}, {"rev": 12.52, "opm": 64.0, "q": 0.0, "p": 0.0, "c": 0.0, "f": 0.0, "fixedRatio": 65.0}], "27.4Q": [{"rev": 17.07, "opm": 46.6, "q": 0.0, "p": 0.0, "c": 0.0, "f": 0.0, "fixedRatio": 35.0}, {"rev": 12.52, "opm": 64.0, "q": 0.0, "p": 0.0, "c": 0.0, "f": 0.0, "fixedRatio": 65.0}]}, "initFy3": [{"rev": 71.69, "opm": 46.6, "q": 3.0, "p": 2.0, "c": 1.0, "f": 2.0, "fixedRatio": 35.0}, {"rev": 52.58, "opm": 64.0, "q": 3.0, "p": 2.0, "c": 1.0, "f": 2.0, "fixedRatio": 65.0}], "consAnnual": {"2026": {"rev": 107.42, "op": 113.75, "opm": 105.9, "eps": 19.75}, "2027": {"rev": 167.58, "op": 177.46, "opm": 105.9, "eps": 30.81}, "2028": {"rev": null, "op": null, "opm": null, "eps": null}}, "consQuarterly": {}};
+const STORAGE_KEY = `eq_sim_hybrid_v1_${P.market}_${P.ticker}_${P.fy1}`;
+const ALL_SLOTS = [...P.lockedQKeys, ...P.forecastQKeys, P.fy3Key];
+const Q_SLOTS = [...P.lockedQKeys, ...P.forecastQKeys];
+
+let state = loadState();
+let computed = null;
+
+function escHtml(s) {
+  return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function defaultState() {
+  const slots = {};
+  P.lockedQKeys.forEach(qk => {
+    const ld = P.lockedQData[qk];
+    slots[qk] = ld.segments.map((r, i) => ({
+      rev: r.rev, opm: r.opm, q: 0, p: 0, c: 0, f: 0,
+      fixedRatio: Math.round((P.segments[i].fixed_cost_ratio || 0.4) * 100)
+    }));
+  });
+  P.forecastQKeys.forEach(qk => {
+    slots[qk] = P.initForecastQ[qk].map(r => ({ ...r }));
+  });
+  slots[P.fy3Key] = P.initFy3.map(r => ({ ...r }));
+  return {
+    mode: 'cust',
+    chartScope: 'annual',
+    rightMetric: 'op',
+    custSub: 'simple',
+    driverBasis: 'qoq',
+    activeSlot: P.forecastQKeys[0] || P.fy3Key,
+    actualsUnlocked: false,
+    valMethod: P.valMethod || 'Fwd PER',
+    targetFy: String(P.fy1),
+    multiple: P.defaultMultiple || 12.0,
+    taxRate: P.taxRate || 22.0,
+    elimPct: P.elimPct || 0.0,
+    slots
+  };
+}
+
+function loadState() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      const def = defaultState();
+      if (parsed && parsed.slots && ALL_SLOTS.every(k => Array.isArray(parsed.slots[k]) && parsed.slots[k].length === P.segments.length)) {
+        return { ...def, ...parsed };
+      }
+    }
+  } catch (e) {}
+  return defaultState();
+}
+
+function saveState() {
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (e) {}
+}
+
+function showToast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  setTimeout(() => t.classList.remove('show'), 2200);
+}
+
+function fmtNum(v, dec = 1) {
+  if (v === null || v === undefined || isNaN(v)) return '-';
+  const d = Math.abs(v) >= 1000 ? 0 : dec;
+  return v.toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
+}
+function fmtPrice(v) {
+  if (v === null || v === undefined || isNaN(v)) return '-';
+  return P.currency === 'KRW'
+    ? Math.round(v).toLocaleString('en-US') + '원'
+    : '$' + v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+function fmtPct(v, signed = true) {
+  if (v === null || v === undefined || isNaN(v)) return '-';
+  return (signed && v > 0 ? '+' : '') + v.toFixed(1) + '%';
+}
+
+function getPrevQKey(qk) {
+  const m = qk.match(/^(\d{2})\.([1-4])Q$/);
+  if (!m) return null;
+  const y = parseInt(m[1], 10), q = parseInt(m[2], 10);
+  if (q > 1) return `${String(y).padStart(2,'0')}.${q-1}Q`;
+  return `${String(y-1).padStart(2,'0')}.4Q`;
+}
+function getYoYQKey(qk) {
+  const m = qk.match(/^(\d{2})\.([1-4])Q$/);
+  if (!m) return null;
+  return `${String(parseInt(m[1],10)-1).padStart(2,'0')}.${m[2]}Q`;
+}
+
+function getSlotBaseSeg(slotKey, segIdx, basis, calcSlots, rollups) {
+  if (slotKey === P.fy3Key) {
+    const fy2Seg = rollups[String(P.fy2)].seg[segIdx];
+    return { rev: fy2Seg.rev, op: fy2Seg.op };
+  }
+  const refKey = basis === 'yoy' ? getYoYQKey(slotKey) : getPrevQKey(slotKey);
+  if (refKey && calcSlots[refKey]) {
+    return { rev: calcSlots[refKey].seg[segIdx].rev, op: calcSlots[refKey].seg[segIdx].op };
+  }
+  if (refKey && P.priorQBaseline[refKey]) {
+    const r = P.priorQBaseline[refKey].segments[segIdx];
+    return { rev: r.rev, op: r.op };
+  }
+  const fallbackPrev = getPrevQKey(slotKey);
+  if (fallbackPrev && calcSlots[fallbackPrev]) {
+    return { rev: calcSlots[fallbackPrev].seg[segIdx].rev, op: calcSlots[fallbackPrev].seg[segIdx].op };
+  }
+  const lastPrev = P.priorQBaseline[`${String(P.baseYear).slice(-2)}.4Q`];
+  if (lastPrev) return { rev: lastPrev.segments[segIdx].rev, op: lastPrev.segments[segIdx].op };
+  return { rev: P.segments[segIdx].base_annual_rev / 4, op: P.segments[segIdx].base_annual_op / 4 };
+}
+
+function computeModel() {
+  const elimMult = 1 + (Number(state.elimPct) || 0) / 100;
+  const taxMult = 1 - (Number(state.taxRate) || 22) / 100;
+  const calcSlots = {};
+
+  function evalSlot(slotKey) {
+    const rows = state.slots[slotKey];
+    let segSumRev = 0, segSumOp = 0;
+    const segOut = rows.map(r => {
+      const rev = Math.max(0, Number(r.rev) || 0);
+      const opm = Number(r.opm) || 0;
+      const op = rev * (opm / 100);
+      segSumRev += rev;
+      segSumOp += op;
+      return { rev, op, opm };
+    });
+    const totRev = segSumRev * elimMult;
+    const totOp = segSumOp;
+    const totOpm = totRev > 0 ? (totOp / totRev) * 100 : 0;
+    const ni = totOp * taxMult;
+    const eps = P.shares > 0 ? (ni * P.unitMult) / P.shares : 0;
+    calcSlots[slotKey] = { seg: segOut, segSumRev, totRev, totOp, totOpm, ni, eps };
+  }
+
+  Q_SLOTS.forEach(evalSlot);
+
+  function rollupYear(yr) {
+    const y2 = String(yr).slice(-2);
+    const qs = [1, 2, 3, 4].map(q => calcSlots[`${y2}.${q}Q`]);
+    const seg = P.segments.map((_, i) => {
+      const r = qs.reduce((a, c) => a + (c ? c.seg[i].rev : 0), 0);
+      const o = qs.reduce((a, c) => a + (c ? c.seg[i].op : 0), 0);
+      return { rev: r, op: o, opm: r > 0 ? (o / r) * 100 : 0 };
+    });
+    const totRev = qs.reduce((a, c) => a + (c ? c.totRev : 0), 0);
+    const totOp = qs.reduce((a, c) => a + (c ? c.totOp : 0), 0);
+    const totOpm = totRev > 0 ? (totOp / totRev) * 100 : 0;
+    const ni = totOp * taxMult;
+    const eps = P.shares > 0 ? (ni * P.unitMult) / P.shares : 0;
+    return { seg, totRev, totOp, totOpm, ni, eps };
+  }
+
+  const rollups = {};
+  rollups[String(P.fy1)] = rollupYear(P.fy1);
+  rollups[String(P.fy2)] = rollupYear(P.fy2);
+
+  evalSlot(P.fy3Key);
+  rollups[String(P.fy3)] = {
+    seg: calcSlots[P.fy3Key].seg,
+    totRev: calcSlots[P.fy3Key].totRev,
+    totOp: calcSlots[P.fy3Key].totOp,
+    totOpm: calcSlots[P.fy3Key].totOpm,
+    ni: calcSlots[P.fy3Key].ni,
+    eps: calcSlots[P.fy3Key].eps
+  };
+
+  const tFy = state.targetFy || String(P.fy1);
+  const tAnn = rollups[tFy] || rollups[String(P.fy1)];
+  const mult = Number(state.multiple) || 0;
+  let tp = 0;
+  if (state.valMethod === 'Fwd PBR') {
+    const bpsBase = P.bps || (P.price > 0 ? P.price / 1.5 : 0);
+    tp = bpsBase * mult;
+  } else if (state.valMethod === 'Fwd PSR') {
+    const sps = P.shares > 0 ? (tAnn.totRev * P.unitMult) / P.shares : 0;
+    tp = sps * mult;
+  } else {
+    tp = tAnn.eps * mult;
+  }
+  const upside = P.price > 0 ? ((tp - P.price) / P.price) * 100 : null;
+  const consFy = P.consAnnual[tFy] || {};
+  const consGap = (consFy.eps && Math.abs(consFy.eps) > 1e-6)
+    ? ((tAnn.eps - consFy.eps) / Math.abs(consFy.eps)) * 100
+    : (P.consTP && P.consTP > 0 ? ((tp - P.consTP) / P.consTP) * 100 : null);
+
+  return { calcSlots, rollups, tp, upside, consGap, targetAnn: tAnn };
+}
+
+function renderKPIs() {
+  const c = computed;
+  const fy1A = c.rollups[String(P.fy1)];
+  const fy2A = c.rollups[String(P.fy2)];
+  const upCls = c.upside === null ? '' : (c.upside >= 0 ? 'pos' : 'neg');
+  const gapCls = c.consGap === null ? '' : (c.consGap >= 0 ? 'pos' : 'neg');
+  const fwdPerCur = (P.price > 0 && fy1A.eps > 0) ? (P.price / fy1A.eps).toFixed(1) + 'x' : '-';
+  document.getElementById('kpi-grid').innerHTML = `
+    <div class="kpi">
+      <span class="kpi-lbl">내 목표주가 (${escHtml(state.valMethod)} ${state.multiple}x · ${state.targetFy}E)</span>
+      <span class="kpi-val">${fmtPrice(c.tp)}</span>
+      <span class="kpi-sub">현재가 대비 <span class="${upCls}">${fmtPct(c.upside)}</span>${P.consTP ? ` · 시장TP ${fmtPrice(P.consTP)}` : ''}</span>
+    </div>
+    <div class="kpi">
+      <span class="kpi-lbl">추정 EPS (${P.fy1}E / ${P.fy2}E 합산)</span>
+      <span class="kpi-val">${fmtPrice(fy1A.eps)} <span style="font-size:12px;color:#9ca3af;">/ ${fmtPrice(fy2A.eps)}</span></span>
+      <span class="kpi-sub">현재가 기준 ${P.fy1}E PER <span class="sky">${fwdPerCur}</span></span>
+    </div>
+    <div class="kpi">
+      <span class="kpi-lbl">시장 컨센서스 괴리율 (${state.targetFy}E)</span>
+      <span class="kpi-val"><span class="${gapCls}">${fmtPct(c.consGap)}</span></span>
+      <span class="kpi-sub">컨센 EPS ${fmtPrice((P.consAnnual[state.targetFy]||{}).eps)}</span>
+    </div>
+    <div class="kpi">
+      <span class="kpi-lbl">${P.fy1}E 합산 매출 · 영업이익 (${escHtml(P.unit)})</span>
+      <span class="kpi-val">${fmtNum(fy1A.totRev)} / ${fmtNum(fy1A.totOp)}</span>
+      <span class="kpi-sub">OPM <span class="amber">${fy1A.totOpm.toFixed(1)}%</span> · ${P.fy2}E OP ${fmtNum(fy2A.totOp)} (${fy2A.totOpm.toFixed(1)}%)</span>
+    </div>
+  `;
+}
+
+function renderCharts() {
+  const c = computed;
+  const isQ = state.chartScope === 'quarterly';
+  document.getElementById('left-chart-title').textContent = `전사 매출 추이 & 추정 (${P.unit} · ${isQ ? '분기' : '연간'})`;
+  document.getElementById('right-chart-title').textContent = `전사 ${state.rightMetric.toUpperCase()} 추이 & 추정 (${isQ ? '분기' : '연간'})`;
+
+  let xLabels = [], actRev = [], custRev = [], consRev = [];
+  let actR = [], custR = [], consR = [];
+  const metric = state.rightMetric;
+
+  if (!isQ) {
+    const hLen = P.histAnnual.length;
+    const fYears = [String(P.fy1), String(P.fy2), String(P.fy3)];
+    xLabels = [...P.histAnnual.map(h => h.period), ...fYears.map(y => y + 'E')];
+    P.histAnnual.forEach(h => {
+      actRev.push(h.rev);
+      actR.push(metric === 'op' ? h.op : (metric === 'opm' ? (h.rev > 0 && h.op !== null ? (h.op / h.rev) * 100 : null) : h.eps));
+      custRev.push(null); consRev.push(null); custR.push(null); consR.push(null);
+    });
+    if (hLen > 0) {
+      custRev[hLen - 1] = actRev[hLen - 1];
+      consRev[hLen - 1] = actRev[hLen - 1];
+      custR[hLen - 1] = actR[hLen - 1];
+      consR[hLen - 1] = actR[hLen - 1];
+    }
+    fYears.forEach(y => {
+      const a = c.rollups[y];
+      const cs = P.consAnnual[y] || {};
+      actRev.push(null); actR.push(null);
+      custRev.push(a.totRev);
+      custR.push(metric === 'op' ? a.totOp : (metric === 'opm' ? a.totOpm : a.eps));
+      consRev.push(cs.rev ?? null);
+      consR.push(metric === 'op' ? (cs.op ?? null) : (metric === 'opm' ? (cs.opm ?? null) : (cs.eps ?? null)));
+    });
+  } else {
+    const histPrior = P.histQuarters.filter(h => !P.lockedQKeys.includes(h.period));
+    const actKeys = [...histPrior.map(h => h.period), ...P.lockedQKeys];
+    xLabels = [...actKeys, ...P.forecastQKeys];
+    histPrior.forEach(h => {
+      const opm = (h.rev > 0 && h.op !== null) ? (h.op / h.rev) * 100 : null;
+      actRev.push(h.rev);
+      actR.push(metric === 'op' ? h.op : (metric === 'opm' ? opm : h.eps));
+      custRev.push(null); consRev.push(null); custR.push(null); consR.push(null);
+    });
+    P.lockedQKeys.forEach(qk => {
+      const s = c.calcSlots[qk];
+      actRev.push(s.totRev);
+      actR.push(metric === 'op' ? s.totOp : (metric === 'opm' ? s.totOpm : s.eps));
+      custRev.push(null); consRev.push(null); custR.push(null); consR.push(null);
+    });
+    const bridgeIdx = actKeys.length - 1;
+    if (bridgeIdx >= 0) {
+      custRev[bridgeIdx] = actRev[bridgeIdx];
+      consRev[bridgeIdx] = actRev[bridgeIdx];
+      custR[bridgeIdx] = actR[bridgeIdx];
+      consR[bridgeIdx] = actR[bridgeIdx];
+    }
+    P.forecastQKeys.forEach(qk => {
+      const s = c.calcSlots[qk];
+      const cs = P.consQuarterly[qk] || {};
+      actRev.push(null); actR.push(null);
+      custRev.push(s.totRev);
+      custR.push(metric === 'op' ? s.totOp : (metric === 'opm' ? s.totOpm : s.eps));
+      consRev.push(cs.rev ?? null);
+      consR.push(metric === 'op' ? (cs.op ?? null) : (metric === 'opm' ? (cs.opm ?? null) : (cs.eps ?? null)));
+    });
+  }
+
+  const baseLayout = (unitSuffix) => ({
+    paper_bgcolor: 'rgba(0,0,0,0)', plot_bgcolor: 'rgba(0,0,0,0)',
+    margin: { l: 48, r: 18, t: 16, b: 28 },
+    hovermode: 'x unified',
+    hoverlabel: { bgcolor: '#1f2937', bordercolor: '#4b5563', font: { size: 11, color: '#f3f4f6' } },
+    xaxis: {
+      type: 'category',
+      categoryorder: 'array',
+      categoryarray: xLabels,
+      showgrid: false,
+      tickfont: { size: 10, color: '#9ca3af' },
+      linecolor: 'rgba(156,163,175,0.2)'
+    },
+    yaxis: {
+      showgrid: true,
+      gridcolor: 'rgba(156,163,175,0.11)',
+      zeroline: true,
+      zerolinecolor: 'rgba(156,163,175,0.25)',
+      tickfont: { size: 10, color: '#9ca3af' },
+      ticksuffix: unitSuffix
+    },
+    legend: { orientation: 'h', y: 1.13, x: 0, font: { size: 10, color: '#cbd5e1' } }
+  });
+
+  const revTraces = [
+    { x: xLabels, y: actRev, name: '확정', type: 'scatter', mode: 'lines+markers', line: { color: '#e07a5f', width: 2.3 }, marker: { size: 5 } },
+    { x: xLabels, y: consRev, name: '컨센서스', type: 'scatter', mode: 'lines+markers', line: { color: '#34d399', width: 2, dash: 'dot' }, marker: { size: 5, symbol: 'diamond' } },
+    { x: xLabels, y: custRev, name: '커스텀', type: 'scatter', mode: 'lines+markers', line: { color: '#60a5fa', width: 2.3, dash: 'dash' }, marker: { size: 5.5 } }
+  ];
+  Plotly.react('plot-rev', revTraces, baseLayout(''), { displayModeBar: false, responsive: true });
+
+  const rSuffix = metric === 'opm' ? '%' : '';
+  const profTraces = [
+    { x: xLabels, y: actR, name: '확정', type: 'scatter', mode: 'lines+markers', line: { color: '#f2cc8f', width: 2.3 }, marker: { size: 5 } },
+    { x: xLabels, y: consR, name: '컨센서스', type: 'scatter', mode: 'lines+markers', line: { color: '#34d399', width: 2, dash: 'dot' }, marker: { size: 5, symbol: 'diamond' } },
+    { x: xLabels, y: custR, name: '커스텀', type: 'scatter', mode: 'lines+markers', line: { color: '#60a5fa', width: 2.3, dash: 'dash' }, marker: { size: 5.5 } }
+  ];
+  Plotly.react('plot-prof', profTraces, baseLayout(rSuffix), { displayModeBar: false, responsive: true });
+}
+
+function renderSlotBar() {
+  const wrap = document.getElementById('slot-buttons');
+  let html = '';
+  if (P.lockedQKeys.length) {
+    P.lockedQKeys.forEach(qk => {
+      const act = state.activeSlot === qk ? 'active' : '';
+      const icon = state.actualsUnlocked ? '🔓' : '🔒';
+      html += `<button class="slot-btn locked ${act}" onclick="setActiveSlot('${qk}')">${qk} ${icon}</button>`;
+    });
+    html += `<span class="slot-sep">|</span>`;
+  }
+  P.forecastQKeys.forEach(qk => {
+    const act = state.activeSlot === qk ? 'active' : '';
+    html += `<button class="slot-btn ${act}" onclick="setActiveSlot('${qk}')">${qk}</button>`;
+  });
+  html += `<span class="slot-sep">|</span>`;
+  html += `<button class="slot-btn fy3 ${state.activeSlot === P.fy3Key ? 'active' : ''}" onclick="setActiveSlot('${P.fy3Key}')">${P.fy3Key} (연간)</button>`;
+  wrap.innerHTML = html;
+
+  const btnU = document.getElementById('btn-unlock-actuals');
+  btnU.textContent = state.actualsUnlocked ? '🔒 확정치 다시 잠금' : '🔓 확정치 보정';
+  btnU.classList.toggle('warn', state.actualsUnlocked);
+  btnU.classList.toggle('hidden', P.lockedQKeys.length === 0);
+}
+
+function renderRollupBar() {
+  const r1 = computed.rollups[String(P.fy1)];
+  const r2 = computed.rollups[String(P.fy2)];
+  const r3 = computed.rollups[String(P.fy3)];
+  document.getElementById('rollup-bar').innerHTML = `
+    <span><b>연간 자동 합산</b></span>
+    <span><span class="sky">${P.fy1}E</span>: 매출 <b>${fmtNum(r1.totRev)}</b> · OP <b>${fmtNum(r1.totOp)}</b> (${r1.totOpm.toFixed(1)}%)</span>
+    <span><span class="mint">${P.fy2}E</span>: 매출 <b>${fmtNum(r2.totRev)}</b> · OP <b>${fmtNum(r2.totOp)}</b> (${r2.totOpm.toFixed(1)}%)</span>
+    <span><span class="amber">${P.fy3}E</span>: 매출 <b>${fmtNum(r3.totRev)}</b> · OP <b>${fmtNum(r3.totOp)}</b> (${r3.totOpm.toFixed(1)}%)</span>
+  `;
+}
+
+function renderCustTable() {
+  const sk = state.activeSlot;
+  const isLocked = P.lockedQKeys.includes(sk) && !state.actualsUnlocked;
+  const rows = state.slots[sk];
+  const calc = computed.calcSlots[sk];
+  const isFy3 = sk === P.fy3Key;
+  const revStep = (P.unit === '조원' || P.unit === '$B') ? '0.1' : '10';
+
+  if (state.custSub === 'simple') {
+    let html = `<table><thead><tr>
+      <th>사업부문 (${escHtml(sk)} ${isLocked ? '<span class="badge b-lock">확정 잠금</span>' : '<span class="badge b-est">편집 가능</span>'})</th>
+      <th>매출 (${escHtml(P.unit)})</th>
+      <th>OPM (%)</th>
+      <th>영업이익 (${escHtml(P.unit)})</th>
+      <th>${isFy3 ? '직전연도 대비' : 'QoQ (%)'}</th>
+      <th>YoY (%)</th>
+    </tr></thead><tbody>`;
+
+    P.segments.forEach((sm, i) => {
+      const r = rows[i];
+      const cur = calc.seg[i];
+      const baseQoq = getSlotBaseSeg(sk, i, 'qoq', computed.calcSlots, computed.rollups);
+      const baseYoy = getSlotBaseSeg(sk, i, 'yoy', computed.calcSlots, computed.rollups);
+      const qoq = baseQoq.rev > 0 ? ((cur.rev - baseQoq.rev) / baseQoq.rev) * 100 : null;
+      const yoy = baseYoy.rev > 0 ? ((cur.rev - baseYoy.rev) / baseYoy.rev) * 100 : null;
+      html += `<tr>
+        <td><div class="seg-name">${escHtml(sm.name)}</div>${sm.checkpoint ? `<div class="seg-hint" title="${escHtml(sm.checkpoint)}">🔎 ${escHtml(sm.checkpoint)}</div>` : ''}</td>
+        <td><input class="num-in" type="number" step="${revStep}" value="${Number(r.rev).toFixed(2)}" ${isLocked ? 'disabled' : ''} onchange="onSimpleEdit(${i},'rev',this.value)"></td>
+        <td><input class="num-in" type="number" step="0.5" value="${Number(r.opm).toFixed(1)}" ${isLocked ? 'disabled' : ''} onchange="onSimpleEdit(${i},'opm',this.value)"></td>
+        <td><b>${fmtNum(cur.op)}</b></td>
+        <td class="${qoq === null ? '' : (qoq >= 0 ? 'pos' : 'neg')}">${fmtPct(qoq)}</td>
+        <td class="${yoy === null ? '' : (yoy >= 0 ? 'pos' : 'neg')}">${fmtPct(yoy)}</td>
+      </tr>`;
+    });
+
+    let prevTotRev = null, yoyTotRev = null;
+    if (isFy3) {
+      prevTotRev = computed.rollups[String(P.fy2)].totRev;
+      yoyTotRev = prevTotRev;
+    } else {
+      const pq = getPrevQKey(sk);
+      const yq = getYoYQKey(sk);
+      prevTotRev = (computed.calcSlots[pq] && computed.calcSlots[pq].totRev) ?? (P.priorQBaseline[pq] && P.priorQBaseline[pq].actual_tot_rev) ?? null;
+      yoyTotRev = (computed.calcSlots[yq] && computed.calcSlots[yq].totRev) ?? (P.priorQBaseline[yq] && P.priorQBaseline[yq].actual_tot_rev) ?? null;
+    }
+    const totQoq = prevTotRev > 0 ? ((calc.totRev - prevTotRev) / prevTotRev) * 100 : null;
+    const totYoy = yoyTotRev > 0 ? ((calc.totRev - yoyTotRev) / yoyTotRev) * 100 : null;
+
+    html += `<tr class="tot-row">
+      <td>전사 합계 (내부거래 ${state.elimPct}% 반영)</td>
+      <td>${fmtNum(calc.totRev)}</td>
+      <td>${calc.totOpm.toFixed(1)}%</td>
+      <td>${fmtNum(calc.totOp)}</td>
+      <td class="${totQoq === null ? '' : (totQoq >= 0 ? 'pos' : 'neg')}">${fmtPct(totQoq)}</td>
+      <td class="${totYoy === null ? '' : (totYoy >= 0 ? 'pos' : 'neg')}">${fmtPct(totYoy)}</td>
+    </tr></tbody></table>`;
+    document.getElementById('cust-table-wrap').innerHTML = html;
+  } else {
+    const basis = isFy3 ? 'yoy' : state.driverBasis;
+    const basisLbl = basis === 'yoy' ? 'YoY' : 'QoQ';
+    let html = `<table><thead><tr>
+      <th>사업부문 (${escHtml(sk)} · ${basisLbl} 기준)</th>
+      <th>Q% (물량)</th>
+      <th>P% (판가)</th>
+      <th>C% (변동비)</th>
+      <th>F% (고정비)</th>
+      <th>고정비%</th>
+      <th>산출 매출</th>
+      <th>산출 OP (OPM)</th>
+    </tr></thead><tbody>`;
+
+    P.segments.forEach((sm, i) => {
+      const r = rows[i];
+      const cur = calc.seg[i];
+      const lb = sm.labels || {};
+      html += `<tr>
+        <td><div class="seg-name">${escHtml(sm.name)}</div>${sm.checkpoint ? `<div class="seg-hint" title="${escHtml(sm.checkpoint)}">🔎 ${escHtml(sm.checkpoint)}</div>` : ''}</td>
+        <td><span class="drv-lbl">${escHtml(lb.q || '물량')}</span><input class="num-in drv-in" type="number" step="0.5" value="${Number(r.q||0).toFixed(1)}" ${isLocked ? 'disabled' : ''} onchange="onDriverEdit(${i},'q',this.value)"></td>
+        <td><span class="drv-lbl">${escHtml(lb.p || '판가')}</span><input class="num-in drv-in" type="number" step="0.5" value="${Number(r.p||0).toFixed(1)}" ${isLocked ? 'disabled' : ''} onchange="onDriverEdit(${i},'p',this.value)"></td>
+        <td><span class="drv-lbl">${escHtml(lb.c || '변동비')}</span><input class="num-in drv-in" type="number" step="0.5" value="${Number(r.c||0).toFixed(1)}" ${isLocked ? 'disabled' : ''} onchange="onDriverEdit(${i},'c',this.value)"></td>
+        <td><span class="drv-lbl">${escHtml(lb.f || '고정비')}</span><input class="num-in drv-in" type="number" step="0.5" value="${Number(r.f||0).toFixed(1)}" ${isLocked ? 'disabled' : ''} onchange="onDriverEdit(${i},'f',this.value)"></td>
+        <td><input class="num-in drv-in" type="number" step="5" value="${Number(r.fixedRatio||40).toFixed(0)}" ${isLocked ? 'disabled' : ''} onchange="onDriverEdit(${i},'fixedRatio',this.value)"></td>
+        <td><b>${fmtNum(cur.rev)}</b></td>
+        <td><b>${fmtNum(cur.op)}</b> <span class="tb-sub">(${cur.opm.toFixed(1)}%)</span></td>
+      </tr>`;
+    });
+
+    html += `<tr class="tot-row">
+      <td colspan="6">전사 합계 (내부거래 ${state.elimPct}% 반영)</td>
+      <td>${fmtNum(calc.totRev)}</td>
+      <td>${fmtNum(calc.totOp)} (${calc.totOpm.toFixed(1)}%)</td>
+    </tr></tbody></table>`;
+    document.getElementById('cust-table-wrap').innerHTML = html;
+  }
+}
+
+function renderConsTable() {
+  const yrs = [String(P.fy1), String(P.fy2), String(P.fy3)];
+  let html = `<table><thead><tr>
+    <th>구분 (${escHtml(P.unit)})</th>
+    ${yrs.map(y => `<th>${y}E 컨센서스</th><th>${y}E 내 커스텀</th>`).join('')}
+  </tr></thead><tbody>`;
+  const rowDefs = [
+    ['매출액', cs => fmtNum(cs.rev), a => fmtNum(a.totRev)],
+    ['영업이익', cs => fmtNum(cs.op), a => fmtNum(a.totOp)],
+    ['OPM (%)', cs => cs.opm !== null && cs.opm !== undefined ? cs.opm.toFixed(1) + '%' : '-', a => a.totOpm.toFixed(1) + '%'],
+    ['EPS', cs => fmtPrice(cs.eps), a => fmtPrice(a.eps)]
+  ];
+  rowDefs.forEach(([lbl, fC, fM]) => {
+    html += `<tr><td><b>${lbl}</b></td>${yrs.map(y => `<td>${fC(P.consAnnual[y]||{})}</td><td class="sky">${fM(computed.rollups[y])}</td>`).join('')}</tr>`;
+  });
+  html += `</tbody></table>`;
+
+  const qKeys = Object.keys(P.consQuarterly);
+  if (qKeys.length) {
+    html += `<div style="margin-top:10px;font-size:11.5px;font-weight:700;color:#d1d5db;">📅 분기 컨센서스 vs 내 분기 추정</div>
+    <table style="margin-top:4px;"><thead><tr><th>분기</th><th>컨센 매출</th><th>내 매출</th><th>컨센 OP</th><th>내 OP</th></tr></thead><tbody>`;
+    P.forecastQKeys.forEach(qk => {
+      const cq = P.consQuarterly[qk] || {};
+      const mq = computed.calcSlots[qk];
+      html += `<tr><td><b>${qk}</b></td><td>${fmtNum(cq.rev)}</td><td class="sky">${fmtNum(mq.totRev)}</td><td>${fmtNum(cq.op)}</td><td class="sky">${fmtNum(mq.totOp)}</td></tr>`;
+    });
+    html += `</tbody></table>`;
+  }
+  document.getElementById('cons-table-wrap').innerHTML = html;
+  document.getElementById('cons-source-note').textContent = `출처: DB_Companies_Master${P.market === 'KR' ? ' + Naver Finance(FnGuide)' : ' (yfinance)'}`;
+}
+
+function onSimpleEdit(segIdx, field, val) {
+  const num = parseFloat(val);
+  if (isNaN(num)) return;
+  const r = state.slots[state.activeSlot][segIdx];
+  r[field] = num;
+  const base = getSlotBaseSeg(state.activeSlot, segIdx, state.activeSlot === P.fy3Key ? 'yoy' : state.driverBasis, computed.calcSlots, computed.rollups);
+  if (field === 'rev' && base.rev > 0) {
+    const g = ((num / base.rev) - 1) * 100;
+    r.q = Number((g * 0.5).toFixed(1));
+    r.p = Number((((1 + g/100) / Math.max(0.1, 1 + r.q/100) - 1) * 100).toFixed(1));
+  }
+  refreshAll();
+}
+
+function onDriverEdit(segIdx, field, val) {
+  const num = parseFloat(val);
+  if (isNaN(num)) return;
+  const sk = state.activeSlot;
+  const r = state.slots[sk][segIdx];
+  r[field] = num;
+  const basis = sk === P.fy3Key ? 'yoy' : state.driverBasis;
+  const base = getSlotBaseSeg(sk, segIdx, basis, computed.calcSlots, computed.rollups);
+  const qM = 1 + (Number(r.q) || 0) / 100;
+  const pM = 1 + (Number(r.p) || 0) / 100;
+  const cM = 1 + (Number(r.c) || 0) / 100;
+  const fM = 1 + (Number(r.f) || 0) / 100;
+  const fRatio = Math.max(0.05, Math.min(0.95, (Number(r.fixedRatio) || 40) / 100));
+  const newRev = Math.max(0, base.rev * qM * pM);
+  const baseCost = Math.max(0, base.rev - base.op);
+  const baseFixed = baseCost * fRatio;
+  const baseVar = baseCost - baseFixed;
+  const newOp = newRev - (baseVar * qM * cM) - (baseFixed * fM);
+  r.rev = Number(newRev.toFixed(2));
+  r.opm = newRev > 0 ? Number(((newOp / newRev) * 100).toFixed(1)) : 0;
+  refreshAll();
+}
+
+function onGlobalChange() {
+  state.valMethod = document.getElementById('in-val-method').value;
+  state.targetFy = document.getElementById('in-target-fy').value;
+  state.multiple = parseFloat(document.getElementById('in-mult').value) || state.multiple;
+  const taxVal = parseFloat(document.getElementById('in-tax').value);
+  if (!isNaN(taxVal)) state.taxRate = taxVal;
+  const elimVal = parseFloat(document.getElementById('in-elim').value);
+  if (!isNaN(elimVal)) state.elimPct = elimVal;
+  refreshAll();
+}
+
+function applyConsensusFill() {
+  const elimMult = 1 + (Number(state.elimPct) || 0) / 100;
+  const c1 = P.consAnnual[String(P.fy1)] || {};
+  const c2 = P.consAnnual[String(P.fy2)] || {};
+  const c3 = P.consAnnual[String(P.fy3)] || {};
+
+  const refQKey = P.lockedQKeys[P.lockedQKeys.length - 1];
+  const refSegs = refQKey ? state.slots[refQKey] : P.segments.map(s => ({ rev: s.base_annual_rev / 4, opm: s.default_opm }));
+  const refSumRev = refSegs.reduce((a, r) => a + (Number(r.rev) || 0), 0) || 1;
+  const segW = refSegs.map(r => (Number(r.rev) || 0) / refSumRev);
+
+  function fillQuarterFromTot(qk, targetTotRev, targetTotOp) {
+    const grossRev = Math.max(0.1, targetTotRev / Math.max(0.5, elimMult));
+    const curRows = state.slots[qk];
+    const revs = segW.map(w => grossRev * w);
+    const baseOps = revs.map((rv, i) => rv * ((Number(refSegs[i].opm) || 10) / 100));
+    const baseOpSum = baseOps.reduce((a, b) => a + b, 0);
+    const deltaOp = (targetTotOp !== null && targetTotOp !== undefined) ? (targetTotOp - baseOpSum) : 0;
+    revs.forEach((rv, i) => {
+      const op_i = baseOps[i] + deltaOp * segW[i];
+      curRows[i].rev = Number(rv.toFixed(2));
+      curRows[i].opm = rv > 0 ? Number(Math.max(-50, Math.min(85, (op_i / rv) * 100)).toFixed(1)) : 0;
+    });
+  }
+
+  const fy1RemKeys = P.forecastQKeys.filter(k => k.startsWith(String(P.fy1).slice(-2) + '.'));
+  if (fy1RemKeys.length && c1.rev) {
+    let lockedRev = 0, lockedOp = 0;
+    P.lockedQKeys.forEach(qk => {
+      const s = computed.calcSlots[qk];
+      lockedRev += s.totRev;
+      lockedOp += s.totOp;
+    });
+    const remRev = Math.max(0.1, c1.rev - lockedRev);
+    const remOp = c1.op !== null && c1.op !== undefined ? (c1.op - lockedOp) : null;
+    const wArr = fy1RemKeys.map(qk => (P.consQuarterly[qk]?.rev) || P.seasonality[parseInt(qk.split('.')[1][0],10)-1] || 0.25);
+    const wSum = wArr.reduce((a, b) => a + b, 0) || 1;
+    fy1RemKeys.forEach((qk, idx) => {
+      const f = wArr[idx] / wSum;
+      fillQuarterFromTot(qk, remRev * f, remOp !== null ? remOp * f : null);
+    });
+  }
+
+  const fy2Keys = P.forecastQKeys.filter(k => k.startsWith(String(P.fy2).slice(-2) + '.'));
+  if (fy2Keys.length && (c2.rev || c1.rev)) {
+    const fy2TotRev = c2.rev || (c1.rev * 1.12);
+    const fy2TotOp = c2.op !== null && c2.op !== undefined ? c2.op : (c1.op ? c1.op * 1.15 : null);
+    const wArr = fy2Keys.map((qk, idx) => (P.consQuarterly[qk]?.rev) || P.seasonality[idx] || 0.25);
+    const wSum = wArr.reduce((a, b) => a + b, 0) || 1;
+    fy2Keys.forEach((qk, idx) => {
+      const f = wArr[idx] / wSum;
+      fillQuarterFromTot(qk, fy2TotRev * f, fy2TotOp !== null ? fy2TotOp * f : null);
+    });
+  }
+
+  const fy3TotRev = c3.rev || ((c2.rev || c1.rev || 100) * 1.05);
+  const fy3TotOp = c3.op !== null && c3.op !== undefined ? c3.op : ((c2.op || c1.op || 10) * 1.03);
+  fillQuarterFromTot(P.fy3Key, fy3TotRev, fy3TotOp);
+
+  refreshAll();
+  showToast('⚡ 확정 분기는 유지하고 잔여 분기·연간을 컨센서스 기준으로 채웠습니다.');
+}
+
+function copyNotionMarkdown() {
+  const c = computed;
+  const r1 = c.rollups[String(P.fy1)], r2 = c.rollups[String(P.fy2)], r3 = c.rollups[String(P.fy3)];
+  const lines = [
+    `### 📈 ${P.name} (${P.ticker}) 이익 추정 요약 (단위: ${P.unit})`,
+    `- **상단 DB 입력값:** \`Val_Method=${state.valMethod}\` | \`My_EPS_FY1=${P.currency === 'KRW' ? Math.round(r1.eps) : r1.eps.toFixed(2)}\` | \`Target_Multiple=${state.multiple}\` | **목표주가 ${fmtPrice(c.tp)}** (상승여력 ${fmtPct(c.upside)}, Cons Gap ${fmtPct(c.consGap)})`,
+    ``,
+    `| 연간 합산 | ${P.fy1}E (합산) | ${P.fy2}E (합산) | ${P.fy3}E |`,
+    `| :--- | :---: | :---: | :---: |`,
+    `| **전사 매출** | ${fmtNum(r1.totRev)} | ${fmtNum(r2.totRev)} | ${fmtNum(r3.totRev)} |`,
+    `| **전사 영업이익 (OPM)** | ${fmtNum(r1.totOp)} (${r1.totOpm.toFixed(1)}%) | ${fmtNum(r2.totOp)} (${r2.totOpm.toFixed(1)}%) | ${fmtNum(r3.totOp)} (${r3.totOpm.toFixed(1)}%) |`,
+    `| **추정 EPS** | ${fmtPrice(r1.eps)} | ${fmtPrice(r2.eps)} | ${fmtPrice(r3.eps)} |`,
+    ``,
+    `| 분기 추이 | ${Q_SLOTS.map(k => P.lockedQKeys.includes(k) ? k+'(A)' : k+'(E)').join(' | ')} |`,
+    `| :--- | ${Q_SLOTS.map(() => ':---:').join(' | ')} |`,
+    `| **전사 매출** | ${Q_SLOTS.map(k => fmtNum(c.calcSlots[k].totRev)).join(' | ')} |`,
+    `| **전사 OP** | ${Q_SLOTS.map(k => fmtNum(c.calcSlots[k].totOp)).join(' | ')} |`,
+    `| **OPM(%)** | ${Q_SLOTS.map(k => c.calcSlots[k].totOpm.toFixed(1)+'%').join(' | ')} |`
+  ];
+  const mdText = lines.join('\n');
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(mdText).then(() => {
+      showToast('📋 노션 표(연간 합산 + 분기 추이)가 클립보드에 복사되었습니다!');
+    }).catch(() => fallbackCopy(mdText));
+  } else {
+    fallbackCopy(mdText);
+  }
+}
+
+function fallbackCopy(text) {
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    document.body.removeChild(ta);
+    showToast('📋 노션 표가 클립보드에 복사되었습니다!');
+  } catch (e) {
+    showToast('브라우저 클립보드 권한이 차단되었습니다.');
+  }
+}
+
+function setMode(m) { state.mode = m; refreshAll(); }
+function setChartScope(s) { state.chartScope = s; refreshAll(); }
+function setRightMetric(m) { state.rightMetric = m; refreshAll(); }
+function setCustSub(s) { state.custSub = s; refreshAll(); }
+function setDriverBasis(b) { state.driverBasis = b; refreshAll(); }
+function setActiveSlot(sk) { state.activeSlot = sk; refreshAll(); }
+function toggleUnlockActuals() { state.actualsUnlocked = !state.actualsUnlocked; refreshAll(); }
+function resetState() {
+  localStorage.removeItem(STORAGE_KEY);
+  state = defaultState();
+  syncControlsFromState();
+  refreshAll();
+  showToast('↺ 공시 초기값으로 복원했습니다.');
+}
+
+function syncControlsFromState() {
+  document.getElementById('hdr-title').textContent = `📈 ${P.name} (${P.ticker}) 향후 이익 추정 시뮬레이터`;
+  document.getElementById('hdr-sub').textContent = `현재가 ${fmtPrice(P.price)} · 단위 ${P.unit} · 확정분기 ${P.lockedQKeys.join(', ') || '없음'}`;
+  const selFy = document.getElementById('in-target-fy');
+  selFy.innerHTML = [P.fy1, P.fy2, P.fy3].map(y => `<option value="${y}">${y}E</option>`).join('');
+  document.getElementById('in-val-method').value = state.valMethod;
+  selFy.value = state.targetFy;
+  document.getElementById('in-mult').value = state.multiple;
+  document.getElementById('in-tax').value = state.taxRate;
+  document.getElementById('in-elim').value = state.elimPct;
+}
+
+function refreshAll() {
+  saveState();
+  computed = computeModel();
+
+  document.getElementById('btn-mode-cons').classList.toggle('active', state.mode === 'cons');
+  document.getElementById('btn-mode-cust').classList.toggle('active', state.mode === 'cust');
+  document.getElementById('panel-cons').classList.toggle('hidden', state.mode !== 'cons');
+  document.getElementById('panel-cust').classList.toggle('hidden', state.mode !== 'cust');
+
+  ['l', 'r'].forEach(side => {
+    document.getElementById(`scope-ann-${side}`).classList.toggle('active', state.chartScope === 'annual');
+    document.getElementById(`scope-qtr-${side}`).classList.toggle('active', state.chartScope === 'quarterly');
+  });
+  ['op', 'opm', 'eps'].forEach(m => {
+    document.getElementById(`rm-${m}`).classList.toggle('active', state.rightMetric === m);
+  });
+  document.getElementById('sub-simple').classList.toggle('active', state.custSub === 'simple');
+  document.getElementById('sub-driver').classList.toggle('active', state.custSub === 'driver');
+  document.getElementById('drv-basis-wrap').classList.toggle('hidden', state.custSub !== 'driver' || state.activeSlot === P.fy3Key);
+  document.getElementById('basis-qoq').classList.toggle('active', state.driverBasis === 'qoq');
+  document.getElementById('basis-yoy').classList.toggle('active', state.driverBasis === 'yoy');
+
+  renderKPIs();
+  renderCharts();
+  renderSlotBar();
+  renderRollupBar();
+  renderCustTable();
+  renderConsTable();
+}
+
+try {
+  syncControlsFromState();
+  refreshAll();
+} catch (err) {
+  console.error(err);
+  const el = document.getElementById('hdr-title');
+  if (el) el.textContent = '시뮬레이터 초기화 오류: ' + (err && err.message ? err.message : String(err));
+}
+window.addEventListener('resize', () => {
+  Plotly.Plots.resize('plot-rev');
+  Plotly.Plots.resize('plot-prof');
+});
+</script>
+</body>
+</html>
