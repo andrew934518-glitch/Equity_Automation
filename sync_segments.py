@@ -8,6 +8,7 @@ import re
 import statistics
 import sys
 import time
+import traceback
 import warnings
 import zipfile
 from datetime import datetime, timedelta, timezone
@@ -135,21 +136,36 @@ def safe_float(val) -> float | None:
         return None
 
 
+def as_dict(obj) -> dict:
+    """Gemini가 dict 대신 [dict] 리스트로 감싸 반환해도 안전하게 dict로 정규화."""
+    if isinstance(obj, dict):
+        return obj
+    if isinstance(obj, list):
+        for item in obj:
+            if isinstance(item, dict):
+                return item
+    return {}
+
+
+def as_list(obj) -> list:
+    if isinstance(obj, list):
+        return obj
+    return [obj] if obj is not None else []
+
+
 def resolve_gemini_models() -> list[str]:
-    """재무 표 정밀 추출을 위해 표준 Flash / Pro 모델을 우선 배치하고 flash-lite는 최후 폴백으로 사용."""
+    """재무 표 정밀 추출을 위해 활성 표준 Flash / Pro 모델을 우선 배치하고 404 종료 모델은 영구 제외."""
     exclude = (
         "image", "tts", "audio", "live", "embedding",
         "aqa", "robotics", "computer-use", "veo", "imagen",
     )
     preferred = [
-        "gemini-2.5-flash",
         "gemini-3.5-flash",
         "gemini-3-flash",
-        "gemini-2.5-pro",
-        "gemini-3.5-pro",
         "gemini-3-flash-preview",
+        "gemini-3.5-pro",
+        "gemini-3-pro-preview",
         "gemini-flash-latest",
-        "gemini-2.5-flash-lite",
         "gemini-3.5-flash-lite",
     ]
     cands: list[str] = []
@@ -186,21 +202,27 @@ def resolve_gemini_models() -> list[str]:
 
     probe_body = {"contents": [{"parts": [{"text": "OK"}]}], "generationConfig": {"maxOutputTokens": 16}}
     healthy: list[str] = []
+    failed_hard: set[str] = set()
     for m in ordered[:10]:
         probe_url = f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent?key={GEMINI_API_KEY}"
         try:
-            r = requests.post(probe_url, json=probe_body, timeout=12)
+            r = requests.post(probe_url, json=probe_body, timeout=18)
             if r.status_code == 200:
                 healthy.append(m)
-                if len(healthy) >= 2:
+                if len(healthy) >= 3:
                     break
             else:
+                if r.status_code in (400, 403, 404):
+                    failed_hard.add(m)
                 print(f"[SKIP MODEL] {m} -> HTTP {r.status_code}")
         except requests.exceptions.RequestException as e:
             print(f"[SKIP MODEL] {m} -> {type(e).__name__}: {e}")
 
-    return (healthy + [m for m in ordered[:8] if m not in healthy]) or [
-        "gemini-2.5-flash", "gemini-3-flash", "gemini-flash-latest"
+    if healthy:
+        return healthy
+    fallback = [m for m in ordered[:8] if m not in failed_hard]
+    return fallback or [
+        "gemini-3-flash-preview", "gemini-3.5-flash-lite", "gemini-flash-latest"
     ]
 
 
@@ -210,11 +232,11 @@ def call_gemini_json(prompt: str, model_candidates: list[str], label: str = "ste
         "generationConfig": {"temperature": 0.0, "responseMimeType": "application/json"},
     }
     last_err = ""
-    for m in model_candidates:
+    for m in model_candidates[:4]:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent?key={GEMINI_API_KEY}"
-        for attempt in range(3):
+        for attempt in range(2):
             try:
-                resp = requests.post(url, json=body, timeout=150)
+                resp = requests.post(url, json=body, timeout=90)
             except requests.exceptions.RequestException as e:
                 last_err = f"{m} network/timeout error: {e}"
                 print(f"  -> [RETRY {label}] {last_err}")
@@ -225,7 +247,7 @@ def call_gemini_json(prompt: str, model_candidates: list[str], label: str = "ste
                 txt = resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
                 txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt, flags=re.IGNORECASE)
                 print(f"  -> [GEMINI OK:{label}] via {m}")
-                return json.loads(txt)
+                return as_dict(json.loads(txt))
 
             last_err = f"{m} HTTP {resp.status_code}: {resp.text[:250]}"
             if resp.status_code in (429, 500, 502, 503, 504):
@@ -787,17 +809,22 @@ def _norm_key(s: str) -> str:
 def _scale_filing_extraction(ext: dict, factor: float) -> None:
     if abs(factor - 1.0) < 1e-9:
         return
-    for pk, pd in (ext.get("periods_data") or {}).items():
+    ext = as_dict(ext)
+    for pk, pd in as_dict(ext.get("periods_data")).items():
         if not isinstance(pd, dict):
             continue
         for k in ("total_rev", "total_op"):
             if safe_float(pd.get(k)) is not None:
                 pd[k] = round(safe_float(pd[k]) * factor, 2)
-        for seg in pd.get("segments") or []:
+        for seg in as_list(pd.get("segments")):
+            if not isinstance(seg, dict):
+                continue
             for k in ("rev", "op"):
                 if safe_float(seg.get(k)) is not None:
                     seg[k] = round(safe_float(seg[k]) * factor, 2)
-            for sub in seg.get("sub_segments") or []:
+            for sub in as_list(seg.get("sub_segments")):
+                if not isinstance(sub, dict):
+                    continue
                 for k in ("rev", "op"):
                     if safe_float(sub.get(k)) is not None:
                         sub[k] = round(safe_float(sub[k]) * factor, 2)
@@ -805,8 +832,9 @@ def _scale_filing_extraction(ext: dict, factor: float) -> None:
 
 def _check_single_filing_unit_scale(ext: dict, anchor_map: dict[str, dict]) -> None:
     """개별 공시 단위로 전사 매출 기준표와 비교해 10^k 단위 오차를 즉시 보정."""
+    ext = as_dict(ext)
     ratios = []
-    for pk, pd in (ext.get("periods_data") or {}).items():
+    for pk, pd in as_dict(ext.get("periods_data")).items():
         if not isinstance(pd, dict):
             continue
         anc = anchor_map.get(pk)
@@ -929,15 +957,17 @@ def extract_single_filing_with_gemini(
 
 
 def _validate_period_op_sanity(pk: str, pd: dict, anchor_map: dict[str, dict]) -> list[str]:
-    """단일 기간 추출결과의 치명적 열 밀림·OP 합계 불일치 감지."""
+    """단일 기간 추출결과의 치명적 열 밀림·OP 합계 불일치 감지 (초기 적자 성장주 오탐 방지)."""
+    pd = as_dict(pd)
     issues = []
-    segs = pd.get("segments") or []
+    segs = [s for s in as_list(pd.get("segments")) if isinstance(s, dict)]
     if not segs:
         return ["segments 비어있음"]
-    anc = anchor_map.get(pk)
-    tot_op = (anc.get("op") if anc and anc.get("op") is not None else safe_float(pd.get("total_op")))
+    anc = as_dict(anchor_map.get(pk))
+    tot_rev = anc.get("revenue") if anc.get("revenue") is not None else safe_float(pd.get("total_rev"))
+    tot_op = anc.get("op") if anc.get("op") is not None else safe_float(pd.get("total_op"))
     seg_ops = [safe_float(s.get("op")) for s in segs if safe_float(s.get("op")) is not None]
-    if tot_op is not None and abs(tot_op) > 10.0 and len(seg_ops) >= 2:
+    if tot_op is not None and tot_op > 10.0 and len(seg_ops) >= 2:
         sum_op = sum(seg_ops)
         if abs(sum_op - tot_op) / max(abs(tot_op), 1.0) > 0.35:
             issues.append(f"{pk} 부문 OP 합({sum_op:,.1f}) vs 전사 OP({tot_op:,.1f}) 괴리 35% 초과")
@@ -945,8 +975,10 @@ def _validate_period_op_sanity(pk: str, pd: dict, anchor_map: dict[str, dict]) -
         rv, ov = safe_float(s.get("rev")), safe_float(s.get("op"))
         if rv and rv > 0 and ov is not None:
             opm = (ov / rv) * 100.0
-            if opm > 95.0 or opm < -200.0:
+            if opm > 100.0:
                 issues.append(f"{pk} {s.get('name')} 비정상 OPM({opm:.1f}%)")
+            elif opm < -200.0 and tot_op is not None and tot_op > 0 and tot_rev and tot_rev > 0 and (rv / tot_rev) >= 0.15:
+                issues.append(f"{pk} {s.get('name')} 비정상 적자 OPM({opm:.1f}%)")
     return issues
 
 
@@ -1001,30 +1033,41 @@ def extract_segments_map_reduce(
     merged_ytd: dict[str, dict] = {}
     merged_q_solo: dict[str, dict] = {}
 
+    # 사업부명 매칭 헬퍼 (과거 공시 단절 필터에서도 활용)
+    def find_seg(pd: dict, target_name: str) -> dict | None:
+        tk = _norm_key(target_name)
+        for s in as_list(as_dict(pd).get("segments")):
+            if not isinstance(s, dict):
+                continue
+            sk = _norm_key(s.get("name", ""))
+            if sk == tk or (tk and sk and (tk in sk or sk in tk)):
+                return s
+        return None
+
     for idx_f, f in enumerate(sorted_filings):
         is_primary = idx_f == 0
-        ext = extract_single_filing_with_gemini(
+        ext = as_dict(extract_single_filing_with_gemini(
             company, market, currency, f, anchor_map, canonical_segs, is_primary, model_candidates
-        )
+        ))
 
         # 단일 공시 내부 OP 정합성 1차 체크 → 심각한 열 밀림 감지 시 경고 문구 추가해 1회 재추출
         p_issues = []
-        for pk, pd in (ext.get("periods_data") or {}).items():
+        for pk, pd in as_dict(ext.get("periods_data")).items():
             p_issues.extend(_validate_period_op_sanity(pk, pd, anchor_map))
         if p_issues:
             print(f"    -> [SANITY RETRY] {f['report_nm']}: {'; '.join(p_issues)}")
-            retry_models = [m for m in model_candidates if "pro" in m.lower()] + model_candidates
+            retry_models = list(dict.fromkeys([m for m in model_candidates if "pro" in m.lower()] + model_candidates))
             try:
-                ext_retry = extract_single_filing_with_gemini(
+                ext_retry = as_dict(extract_single_filing_with_gemini(
                     company, market, currency, f, anchor_map, canonical_segs, is_primary, retry_models,
                     extra_warning=(
                         f"\n[⚠️ 이전 추출 오류 경고 — 반드시 수정]\n"
                         f"이전 시도에서 다음 오류가 감지되었다: {'; '.join(p_issues)}.\n"
                         f"재무제표 주석 '부문별 보고' 표의 열 헤더(사업부명)와 행(매출액·영업이익)을 한 칸씩 다시 대조해 정확히 읽어라."
                     ),
-                )
+                ))
                 retry_issues = []
-                for pk, pd in (ext_retry.get("periods_data") or {}).items():
+                for pk, pd in as_dict(ext_retry.get("periods_data")).items():
                     retry_issues.extend(_validate_period_op_sanity(pk, pd, anchor_map))
                 if len(retry_issues) <= len(p_issues):
                     ext = ext_retry
@@ -1033,10 +1076,26 @@ def extract_segments_map_reduce(
 
         if is_primary:
             business_summary = str(ext.get("business_summary", "")).strip()
-            seg_desc_map = ext.get("segment_descriptions") or {}
+            raw_desc = ext.get("segment_descriptions")
+            if isinstance(raw_desc, dict):
+                seg_desc_map = raw_desc
+            elif isinstance(raw_desc, list):
+                seg_desc_map = {
+                    str(it.get("name", "")).strip(): it
+                    for it in raw_desc
+                    if isinstance(it, dict) and str(it.get("name", "")).strip()
+                }
+            else:
+                seg_desc_map = {}
             # 표준 사업부명 확정
-            for pd in (ext.get("periods_data") or {}).values():
-                names = [str(s.get("name", "")).strip() for s in (pd.get("segments") or []) if str(s.get("name", "")).strip()]
+            for pd in as_dict(ext.get("periods_data")).values():
+                if not isinstance(pd, dict):
+                    continue
+                names = [
+                    str(s.get("name", "")).strip()
+                    for s in as_list(pd.get("segments"))
+                    if isinstance(s, dict) and str(s.get("name", "")).strip()
+                ]
                 if names:
                     canonical_segs = names
                     break
@@ -1044,11 +1103,20 @@ def extract_segments_map_reduce(
             notes_list.append(str(ext["notes"]).strip())
 
         # 추출 결과를 연간 / 누적 / 분기단독 버킷에 병합 (최신 공시 우선)
-        for raw_pk, pd in (ext.get("periods_data") or {}).items():
+        for raw_pk, pd in as_dict(ext.get("periods_data")).items():
             if not isinstance(pd, dict):
                 continue
             pk = str(raw_pk).strip()
             if re.fullmatch(r"20\d{2}", pk):
+                # 과거 공시(예: 구 Yandex 20-F)에서 현재 표준 사업부와 1개도 매칭되지 않는 단절 연도 제외
+                if not is_primary and canonical_segs:
+                    has_match = any(
+                        (so := find_seg(pd, cn)) is not None
+                        and (safe_float(so.get("rev")) is not None or safe_float(so.get("op")) is not None)
+                        for cn in canonical_segs
+                    )
+                    if not has_match:
+                        continue
                 if int(pk) >= start_year and pk not in merged_annual:
                     merged_annual[pk] = pd
             elif re.fullmatch(r"20\d{2}\.[1-3]Q누적", pk):
@@ -1064,15 +1132,6 @@ def extract_segments_map_reduce(
 
     if not canonical_segs:
         raise RuntimeError(f"Failed to extract canonical segments for {company}")
-
-    # 사업부명 매칭 헬퍼
-    def find_seg(pd: dict, target_name: str) -> dict | None:
-        tk = _norm_key(target_name)
-        for s in pd.get("segments") or []:
-            sk = _norm_key(s.get("name", ""))
-            if sk == tk or (tk and sk and (tk in sk or sk in tk)):
-                return s
-        return None
 
     # FY1 누적에서 누락된 분기 단독 역산 (2Q단독 = 2Q누적 - 1Q, 3Q단독 = 3Q누적 - 2Q누적)
     ann_years_sorted = sorted(merged_annual.keys(), key=int)
@@ -1131,9 +1190,16 @@ def extract_segments_map_reduce(
     # 대분류 및 하위 사업부 시계열 조립
     segments_out = []
     for cname in canonical_segs:
-        desc_obj = seg_desc_map.get(cname) or next(
+        raw_d = seg_desc_map.get(cname) or next(
             (v for k, v in seg_desc_map.items() if _norm_key(k) == _norm_key(cname)), {}
         )
+        if isinstance(raw_d, list):
+            desc_obj = {"bullets": raw_d, "sub_bullets": {}}
+        elif isinstance(raw_d, str):
+            desc_obj = {"bullets": [raw_d], "sub_bullets": {}}
+        else:
+            desc_obj = as_dict(raw_d)
+
         rev_arr, op_arr = [], []
         sub_names_order: list[str] = []
         sub_by_period: list[dict[str, dict]] = []
@@ -1143,7 +1209,9 @@ def extract_segments_map_reduce(
             rev_arr.append(round(safe_float(s_obj.get("rev")), 2) if (s_obj and safe_float(s_obj.get("rev")) is not None) else None)
             op_arr.append(round(safe_float(s_obj.get("op")), 2) if (s_obj and safe_float(s_obj.get("op")) is not None) else None)
             s_map = {}
-            for sub in (s_obj.get("sub_segments") if s_obj else []) or []:
+            for sub in as_list(s_obj.get("sub_segments") if s_obj else []):
+                if not isinstance(sub, dict):
+                    continue
                 sn = str(sub.get("name", "")).strip()
                 if sn:
                     if sn not in sub_names_order and len(sub_names_order) < 3:
@@ -1152,7 +1220,7 @@ def extract_segments_map_reduce(
             sub_by_period.append(s_map)
 
         sub_out = []
-        sub_desc_map = desc_obj.get("sub_bullets") or {}
+        sub_desc_map = as_dict(desc_obj.get("sub_bullets"))
         for sn in sub_names_order:
             snk = _norm_key(sn)
             s_revs, s_ops = [], []
@@ -1165,14 +1233,14 @@ def extract_segments_map_reduce(
                 "name": sn,
                 "revenue": s_revs,
                 "op": s_ops,
-                "bullets": [str(x).strip() for x in (s_buls or []) if str(x).strip()][:3],
+                "bullets": [str(x).strip() for x in as_list(s_buls) if str(x).strip()][:3],
             })
 
         segments_out.append({
             "name": cname,
             "revenue": rev_arr,
             "op": op_arr,
-            "bullets": [str(x).strip() for x in (desc_obj.get("bullets") or []) if str(x).strip()][:4],
+            "bullets": [str(x).strip() for x in as_list(desc_obj.get("bullets")) if str(x).strip()][:4],
             "sub_segments": sub_out,
         })
 
@@ -1248,13 +1316,18 @@ def extract_segment_drivers_with_gemini(
 
 
 def merge_driver_insights(norm_data: dict, drv_json: dict) -> None:
+    drv_json = as_dict(drv_json)
     by_name = {}
-    for item in drv_json.get("segments", []) or []:
+    for item in as_list(drv_json.get("segments")):
+        if not isinstance(item, dict):
+            continue
         k = _norm_key(item.get("name", ""))
         if k:
             by_name[k] = item
 
-    for seg in norm_data.get("segments", []) or []:
+    for seg in as_list(as_dict(norm_data).get("segments")):
+        if not isinstance(seg, dict):
+            continue
         k = _norm_key(seg.get("name", ""))
         matched = by_name.get(k)
         if not matched:
@@ -1264,10 +1337,10 @@ def merge_driver_insights(norm_data: dict, drv_json: dict) -> None:
                     break
         if matched:
             seg["key_checkpoint"] = str(matched.get("key_checkpoint", "")).strip()
-            seg["revenue_drivers"] = [str(x).strip() for x in (matched.get("revenue_drivers") or []) if str(x).strip()][:4]
-            seg["margin_drivers"] = [str(x).strip() for x in (matched.get("margin_drivers") or []) if str(x).strip()][:4]
-            seg["capex_supply_risks"] = [str(x).strip() for x in (matched.get("capex_supply_risks") or []) if str(x).strip()][:3]
-            dl = matched.get("driver_labels") or {}
+            seg["revenue_drivers"] = [str(x).strip() for x in as_list(matched.get("revenue_drivers")) if str(x).strip()][:4]
+            seg["margin_drivers"] = [str(x).strip() for x in as_list(matched.get("margin_drivers")) if str(x).strip()][:4]
+            seg["capex_supply_risks"] = [str(x).strip() for x in as_list(matched.get("capex_supply_risks")) if str(x).strip()][:3]
+            dl = as_dict(matched.get("driver_labels"))
             seg["driver_labels"] = {
                 "q": str(dl.get("q") or "물량·가동률(Q)")[:18],
                 "p": str(dl.get("p") or "판가·믹스(P)")[:18],
@@ -1340,11 +1413,17 @@ def dedupe_cross_segment_subs(segs: list[dict]) -> None:
         cleaned = []
         par_vals = [v for v in seg.get("revenue", []) if v is not None]
         par_last = par_vals[-1] if par_vals else None
-        for sub in (seg.get("sub_segments") or [])[:3]:
+        for sub in as_list(seg.get("sub_segments"))[:3]:
+            if not isinstance(sub, dict):
+                continue
             sub_nm = _norm_key(sub.get("name", ""))
-            sub_vals = [v for v in sub.get("revenue", []) if v is not None]
+            sub_rev_arr = sub.get("revenue", [])
+            sub_vals = [v for v in sub_rev_arr if v is not None]
             sub_last = sub_vals[-1] if sub_vals else None
             if not sub_vals:
+                continue
+            # 최근 2개 기간 모두 null인 폐지·단종 하위 사업부 자동 제외
+            if len(sub_rev_arr) >= 2 and all(v is None for v in sub_rev_arr[-2:]):
                 continue
             is_dup_other = False
             for o_idx, o_nm, o_last in top_profiles:
@@ -1372,7 +1451,8 @@ def dedupe_cross_segment_subs(segs: list[dict]) -> None:
 
 
 def normalize_and_validate(data: dict, fin_hist: dict, currency: str, start_year: int = 2020) -> tuple[dict, str]:
-    raw_periods = [str(p).strip() for p in data.get("periods", [])]
+    data = as_dict(data)
+    raw_periods = [str(p).strip() for p in as_list(data.get("periods"))]
     raw_n = len(raw_periods)
     if raw_n == 0:
         raise RuntimeError("No periods extracted.")
@@ -1391,15 +1471,19 @@ def normalize_and_validate(data: dict, fin_hist: dict, currency: str, start_year
         full = [safe_float(arr[i]) if i < len(arr) else None for i in range(raw_n)]
         return [round(full[i], 2) if full[i] is not None else None for i in keep_idx]
 
-    tot = data.setdefault("total", {})
+    tot = as_dict(data.get("total"))
+    data["total"] = tot
     tot["revenue"] = pad_trim(tot.get("revenue"))
     tot["op"] = pad_trim(tot.get("op"))
 
-    segs = data.get("segments", []) or []
+    segs = [s for s in as_list(data.get("segments")) if isinstance(s, dict)]
+    data["segments"] = segs
     for seg in segs:
         seg["revenue"] = pad_trim(seg.get("revenue"))
         seg["op"] = pad_trim(seg.get("op"))
-        for sub in (seg.get("sub_segments") or [])[:3]:
+        clean_subs = [sub for sub in as_list(seg.get("sub_segments")) if isinstance(sub, dict)][:3]
+        seg["sub_segments"] = clean_subs
+        for sub in clean_subs:
             sub["revenue"] = pad_trim(sub.get("revenue"))
             sub["op"] = pad_trim(sub.get("op"))
 
@@ -1439,8 +1523,8 @@ def normalize_and_validate(data: dict, fin_hist: dict, currency: str, start_year
         scale_all_numbers(data, 1.0 / 1000.0)
         data["unit"] = "$B"
 
-    # 2.5) 단일 연도 10배 자릿수 오타 보정 (예: Harman 2021년 94.2조 -> 9.42조)
-    def fix_isolated_10x(arr: list):
+    # 2.5) 단일 연도 10배 자릿수 오타 보정 (예: Harman 2021년 94.2조 -> 9.42조, 초고성장주 최신연도 오탐 방지)
+    def fix_isolated_10x(arr: list, is_top_seg: bool = False, parent_arr: list | None = None):
         valid_pts = [(idx, v) for idx, v in enumerate(arr) if v is not None and v > 0]
         if len(valid_pts) < 3:
             return
@@ -1455,14 +1539,28 @@ def normalize_and_validate(data: dict, fin_hist: dict, currency: str, start_year
             if pos + 1 < len(valid_pts):
                 neighbors.append(valid_pts[pos + 1][1])
             ref = max(neighbors) if neighbors else med
-            if ref > 0 and v >= ref * 4.5 and 0.45 * med <= (v / 10.0) <= 1.8 * med:
-                print(f"  -> [CELL SCALE FIX] Isolated 10x typo at idx={idx}: {v} -> {round(v / 10.0, 2)}")
-                arr[idx] = round(v / 10.0, 2)
+            if not (ref > 0 and v >= ref * 4.5 and 0.45 * med <= (v / 10.0) <= 1.8 * med):
+                continue
+            if is_top_seg:
+                # 1/10 축소 시 부문 합계와 전사 매출 괴리가 오히려 커지면 실제 초고성장(예: NBIS)이므로 보정 제외
+                t_r = tot["revenue"][idx] if idx < len(tot["revenue"]) else None
+                if t_r and t_r > 0:
+                    s_sum = sum(s["revenue"][idx] for s in segs if s["revenue"][idx] is not None)
+                    err_before = abs(s_sum - t_r)
+                    err_after = abs((s_sum - v + v / 10.0) - t_r)
+                    if err_after >= err_before * 0.7:
+                        continue
+            elif parent_arr is not None and idx < len(parent_arr):
+                p_v = parent_arr[idx]
+                if p_v is not None and p_v > 0 and v <= p_v * 1.15:
+                    continue
+            print(f"  -> [CELL SCALE FIX] Isolated 10x typo at idx={idx}: {v} -> {round(v / 10.0, 2)}")
+            arr[idx] = round(v / 10.0, 2)
 
     for seg in segs:
-        fix_isolated_10x(seg["revenue"])
+        fix_isolated_10x(seg["revenue"], is_top_seg=True)
         for sub in seg.get("sub_segments") or []:
-            fix_isolated_10x(sub["revenue"])
+            fix_isolated_10x(sub["revenue"], is_top_seg=False, parent_arr=seg["revenue"])
 
     # 3) 타 사업부 중복 종속 제거
     dedupe_cross_segment_subs(segs)
@@ -3374,6 +3472,7 @@ def main() -> None:
             time.sleep(0.5)
         except Exception as e:
             errors += 1
+            traceback.print_exc()
             print(f"[ERROR] {name} ({ticker}): {e}")
 
     if args.prepare_manifest:
