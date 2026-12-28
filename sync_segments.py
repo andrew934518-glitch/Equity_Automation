@@ -2045,9 +2045,25 @@ function renderCharts() {
 
   const baseLayout = (unitSuffix) => ({
     paper_bgcolor: 'rgba(0,0,0,0)', plot_bgcolor: 'rgba(0,0,0,0)',
-    margin: { l: 46, r: 16, t: 16, b: 28 },
-    xaxis: { showgrid: false, tickfont: { size: 10, color: '#9ca3af' }, linecolor: 'rgba(156,163,175,0.2)' },
-    yaxis: { showgrid: true, gridcolor: 'rgba(156,163,175,0.11)', zeroline: true, zerolinecolor: 'rgba(156,163,175,0.25)', tickfont: { size: 10, color: '#9ca3af' }, ticksuffix: unitSuffix },
+    margin: { l: 48, r: 18, t: 16, b: 28 },
+    hovermode: 'x unified',
+    hoverlabel: { bgcolor: '#1f2937', bordercolor: '#4b5563', font: { size: 11, color: '#f3f4f6' } },
+    xaxis: {
+      type: 'category',
+      categoryorder: 'array',
+      categoryarray: xLabels,
+      showgrid: false,
+      tickfont: { size: 10, color: '#9ca3af' },
+      linecolor: 'rgba(156,163,175,0.2)'
+    },
+    yaxis: {
+      showgrid: true,
+      gridcolor: 'rgba(156,163,175,0.11)',
+      zeroline: true,
+      zerolinecolor: 'rgba(156,163,175,0.25)',
+      tickfont: { size: 10, color: '#9ca3af' },
+      ticksuffix: unitSuffix
+    },
     legend: { orientation: 'h', y: 1.13, x: 0, font: { size: 10, color: '#cbd5e1' } }
   });
 
