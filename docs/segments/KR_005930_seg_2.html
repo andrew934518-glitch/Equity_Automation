@@ -1,4 +1,4 @@
-<!doctype html><!-- ver:20261228102804 --><html lang="ko"><head><meta charset="utf-8">
+<!doctype html><!-- ver:20261228104022 --><html lang="ko"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script><style>
 *{box-sizing:border-box;} html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#191919;color:#e5e7eb;font-family:Inter,-apple-system,BlinkMacSystemFont,'Apple SD Gothic Neo','Malgun Gothic',sans-serif;}
@@ -15,7 +15,7 @@
 .tab-btn.active{background:#334155;color:#f8fafc;border-color:#60a5fa;}
 .plot{flex:1;width:100%;min-height:0;}
 </style></head><body><div class="page"><div class="card parent-card"><div class="hdr"><div class="title-wrap"><span class="title">SDC (조원)</span></div><div class="tabs"><button class="tab-btn active" data-card="0" data-tab="0" onclick="renderCardPlot(0,0)">Rev</button><button class="tab-btn" data-card="0" data-tab="1" onclick="renderCardPlot(0,1)">비중</button><button class="tab-btn" data-card="0" data-tab="2" onclick="renderCardPlot(0,2)">OP</button><button class="tab-btn" data-card="0" data-tab="3" onclick="renderCardPlot(0,3)">OPM</button></div></div><div class="plot" id="plot-0"></div></div></div>
-<script>const PERIODS=["2020", "2021", "2022", "2023", "2024", "2025", "2026.3Q누적"];const CARDS=[{"title": "SDC (조원)", "tabs": [{"label": "Rev", "values": [null, 31.71, 30.59, 30.98, 29.84, 29.84, 22.18], "unit": "조원", "color": "#f2cc8f"}, {"label": "비중", "values": [null, 11.3, 10.1, 12.0, 9.9, 8.9, 4.4], "unit": "%", "color": "#94a3b8"}, {"label": "OP", "values": [null, 4.46, 2.24, 5.57, 4.12, 4.12, 2.15], "unit": "조원", "color": "#f2cc8f"}, {"label": "OPM", "values": [null, 14.1, 7.3, 18.0, 13.8, 13.8, 9.7], "unit": "%", "color": "#81b29a"}]}];const X_IDX=PERIODS.map((_,i)=>i);
+<script>const PERIODS=["2020", "2021", "2022", "2023", "2024", "2025", "2026.3Q누적"];const CARDS=[{"title": "SDC (조원)", "tabs": [{"label": "Rev", "values": [null, 31.71, 30.59, 30.98, 29.84, 29.84, 22.18], "unit": "조원", "color": "#f2cc8f"}, {"label": "비중", "values": [null, 11.3, 10.1, 12.0, 9.9, 8.9, 5.1], "unit": "%", "color": "#94a3b8"}, {"label": "OP", "values": [null, 4.46, 2.24, 5.57, 4.12, 4.12, 2.15], "unit": "조원", "color": "#f2cc8f"}, {"label": "OPM", "values": [null, 14.1, 7.3, 18.0, 13.8, 13.8, 9.7], "unit": "%", "color": "#81b29a"}]}];const X_IDX=PERIODS.map((_,i)=>i);
 function hexToRgba(hex, alpha) {
   const h = (hex || '#60a5fa').replace('#', '');
   return `rgba(${parseInt(h.substring(0,2),16)||96},${parseInt(h.substring(2,4),16)||165},${parseInt(h.substring(4,6),16)||250},${alpha})`;
