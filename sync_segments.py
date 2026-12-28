@@ -389,7 +389,7 @@ def collect_kr_filing_context(corp_code: str, start_year: int = 2020) -> tuple[s
     drv_prose_kw = ["사업의 개요", "이사의 경영진단", "시장위험과 위험관리", "연구개발활동"]
 
     num_parts, drv_parts, labels = [], [], []
-    for idx, (item, include_prose, is_recent_interim) in enumerate(selected[:6]):
+    for item, include_prose, is_recent_interim in selected[:6]:
         rno, rnm, rdt = item["rcept_no"], item["report_nm"], item["rcept_dt"]
         labels.append(f"{rnm}({rdt})")
         print(f"  -> Downloading DART {rnm} ({rno})...")
@@ -506,8 +506,12 @@ def fetch_naver_consensus(ticker: str) -> dict:
         r = requests.get(url, headers=WEB_HEADERS, timeout=20)
         if r.status_code != 200:
             return res
-        soup = BeautifulSoup(r.text, "html.parser")
-        tbl = soup.select_one("table.tb_type1.tb_num.tb_type1_ifrs")
+        soup = BeautifulSoup(r.content, "html.parser")
+        tbl = (
+            soup.select_one("div.section.cop_analysis table.tb_type1")
+            or soup.select_one("table.tb_type1.tb_num.tb_type1_ifrs")
+            or soup.select_one("div.section.cop_analysis table")
+        )
         if not tbl:
             return res
 
@@ -632,7 +636,6 @@ def fetch_company_financials_history(
 
     annual.sort(key=lambda x: x["year"])
     quarterly.sort(key=lambda x: (x["year"], x["q"]))
-    # 중복 키 제거 (최신 유지)
     ann_dedup = list({r["period"]: r for r in annual}.values())
     qtr_dedup = list({r["period"]: r for r in quarterly}.values())
     return {"annual": ann_dedup, "quarterly": qtr_dedup}
@@ -674,7 +677,7 @@ def extract_segments_with_gemini(
    - 대분류 아래 서로 다른 세부 매출 항목이 2~3개 명확히 공시된 경우만 넣고, 단일 항목 중복이면 `[]`로 비워라.
 6. **최신 회계연도 분기 단독 실적 (`quarterly_segments`):**
    - 최신 사업보고서 이후 접수된 분기/반기보고서(예: 1Q, 2Q, 3Q)에서 각 분기 **당분기(3개월 단독)** 전사 및 대분류 사업부별 매출·영업이익을 추출하라(누적만 공시되어 있으면 `2Q단독 = 2Q누적 - 1Q`, `3Q단독 = 3Q누적 - 2Q누적`으로 산출). 키 형식은 `"26.1Q"`, `"26.2Q"`, `"26.3Q"`처럼 `YY.nQ`로 통일하라.
-   - 공시에 사업부 분기 수치가 전혀 없으면 `{}`로 비워라.
+   - 공시에 사업부 분기 수치가 전혀 없으면 `{{}}`로 비워라.
 7. 비중(%)이나 OPM(%)은 계산하지 말고 매출(revenue)과 영업이익(op) 숫자만 정확히 추출하라.
 
 [반드시 출력할 JSON 스키마]
@@ -816,8 +819,10 @@ def reconcile_unit_scale(data: dict, annual_anchor: list[dict]) -> float:
 def scale_all_numbers(data: dict, factor: float) -> None:
     if abs(factor - 1.0) < 1e-9:
         return
+
     def mul_arr(arr):
         return [round(v * factor, 2) if v is not None else None for v in arr]
+
     data["total"]["revenue"] = mul_arr(data["total"]["revenue"])
     data["total"]["op"] = mul_arr(data["total"]["op"])
     for seg in data.get("segments", []) or []:
@@ -1189,6 +1194,12 @@ def build_forecast_payload(
     segs = data.get("segments", []) or []
     base_idx = ann_indices[-1] if ann_indices else len(periods) - 1
     base_tot_rev = data["total"]["revenue"][base_idx] or 0.0
+    if not segs:
+        segs = [{
+            "name": "전사 합계",
+            "revenue": data["total"]["revenue"],
+            "op": data["total"]["op"],
+        }]
     base_seg_sum = sum((s["revenue"][base_idx] or 0.0) for s in segs)
     elim_pct = 0.0
     if base_seg_sum > 0 and base_tot_rev > 0:
@@ -1217,9 +1228,9 @@ def build_forecast_payload(
                 "eps": round(qv["eps"], 2) if qv.get("eps") is not None else None,
                 "is_actual": True,
             }
-    # 공시 누적 기간으로 FY1 확정 분기 상한 체크 (예: 2026.3Q누적 -> 3Q까지 확정)
+
     fy1_max_q = 0
-    for qk, qd in qtr_map.items():
+    for qd in qtr_map.values():
         if qd["year"] == fy1 and qd.get("rev") is not None:
             fy1_max_q = max(fy1_max_q, qd["q"])
     for p in periods:
@@ -1227,7 +1238,6 @@ def build_forecast_payload(
         if m:
             fy1_max_q = max(fy1_max_q, int(m.group(1)))
     if fy1_max_q >= 4:
-        # 4분기까지 모두 확정이면 다음 연도로 롤오버하지 않고 3Q까지만 잠그거나 FY1=base_year+1 유지
         fy1_max_q = 3
 
     locked_q_keys = [f"{str(fy1)[2:]}.{q}Q" for q in range(1, fy1_max_q + 1)]
@@ -1236,29 +1246,25 @@ def build_forecast_payload(
         + [f"{str(fy2)[2:]}.{q}Q" for q in range(1, 5)]
     )
 
-    # 과거 분기 차트용 (전년도 1Q ~ FY1 최신 확정 분기)
     prev_q_keys = [f"{str(base_year)[2:]}.{q}Q" for q in range(1, 5)]
     hist_quarters = []
     for qk in prev_q_keys + locked_q_keys:
         if qk in qtr_map:
             hist_quarters.append(qtr_map[qk])
 
-    # 전년도 분기 계절성 비중 (없으면 균등 0.25)
     prev_q_revs = [qtr_map[k]["rev"] for k in prev_q_keys if k in qtr_map and (qtr_map[k]["rev"] or 0) > 0]
     if len(prev_q_revs) == 4 and sum(prev_q_revs) > 0:
         seasonality = [round(v / sum(prev_q_revs), 4) for v in prev_q_revs]
     else:
         seasonality = [0.25, 0.25, 0.25, 0.25]
 
-    # 사업부별 기본 메타 + 비중/마진 계산
-    latest_idx = len(periods) - 1
     seg_meta = []
     latest_seg_revs = []
     for s in segs:
         r_latest = next((v for v in reversed(s["revenue"]) if v is not None and v > 0), 1.0)
-        r_base = s["revenue"][base_idx] if s["revenue"][base_idx] is not None else r_latest
+        r_base = s["revenue"][base_idx] if (base_idx < len(s["revenue"]) and s["revenue"][base_idx] is not None) else r_latest
         op_latest = next((v for v in reversed(s["op"]) if v is not None), None)
-        op_base = s["op"][base_idx] if s["op"][base_idx] is not None else op_latest
+        op_base = s["op"][base_idx] if (base_idx < len(s["op"]) and s["op"][base_idx] is not None) else op_latest
         opm_def = round((op_latest / r_latest) * 100.0, 1) if (op_latest is not None and r_latest > 0) else (
             round((op_base / r_base) * 100.0, 1) if (op_base is not None and r_base > 0) else 10.0
         )
@@ -1298,7 +1304,6 @@ def build_forecast_payload(
         tot_rev = tot_info.get("rev") or ext_q.get("total_rev")
         tot_op = tot_info.get("op") if tot_info.get("op") is not None else ext_q.get("total_op")
 
-        # 분기 전사 실적이 DB에 없고 누적만 있으면 누적 / 분기수 폴백
         if tot_rev is None:
             q_idx = int(qk.split(".")[1][0]) - 1
             tot_rev = round((base_tot_rev or sum_latest_seg) * seasonality[q_idx], 2)
@@ -1321,7 +1326,6 @@ def build_forecast_payload(
                 op_v = round(rv * opm_v / 100.0, 2)
             rows.append({"rev": rv, "op": op_v, "opm": opm_v})
 
-        # 폴백으로 배분된 경우 전사 OP 합계가 DB 확정 OP와 일치하도록 OP 마진 미세 보정
         if used_extracted < len(seg_meta) and tot_op is not None and sum(r["rev"] for r in rows) > 0:
             cur_op = sum(r["op"] for r in rows)
             delta_op = tot_op - cur_op
@@ -1344,7 +1348,7 @@ def build_forecast_payload(
     # 5) 컨센서스 데이터 취합 (DB_Companies_Master + 네이버 연간/분기)
     cons_eps_fy1 = get_num(company_props, "Cons_EPS_FY1")
     cons_eps_fy2 = get_num(company_props, "Cons_EPS_FY2")
-    cons_rev_g = get_num(company_props, "Cons_Rev_Growth")  # decimal (e.g. 0.15 or 1.1692)
+    cons_rev_g = get_num(company_props, "Cons_Rev_Growth")
     cons_tp = get_num(company_props, "Cons_TP")
     fwd_per = get_num(company_props, "Fwd_PER")
     bps_cur = get_num(company_props, "My_BPS_FY1") or (fin_hist["annual"][-1].get("bps") if fin_hist["annual"] else None)
@@ -1392,7 +1396,6 @@ def build_forecast_payload(
                 "eps": round(qv["eps"], 2) if qv.get("eps") is not None else None,
             }
 
-    # 기본 멀티플
     val_method = get_text(company_props, "Val_Method") or "Fwd PER"
     if val_method not in ("Fwd PER", "Fwd PBR"):
         val_method = "Fwd PER"
@@ -1405,7 +1408,6 @@ def build_forecast_payload(
         else:
             def_mult = 12.0 if currency == "KRW" else 20.0
 
-    # 초기 추정 분기값 (직전 확정 분기 런레이트 또는 전년 동기 베이스)
     last_actual_q = locked_q_data[locked_q_keys[-1]] if locked_q_keys else prior_q_baseline[prev_q_keys[-1]]
     init_forecast_q = {}
     for qk in forecast_q_keys:
@@ -1677,6 +1679,10 @@ const Q_SLOTS = [...P.lockedQKeys, ...P.forecastQKeys];
 let state = loadState();
 let computed = null;
 
+function escHtml(s) {
+  return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
 function defaultState() {
   const slots = {};
   P.lockedQKeys.forEach(qk => {
@@ -1745,14 +1751,13 @@ function fmtPrice(v) {
 }
 function fmtPct(v, signed = true) {
   if (v === null || v === undefined || isNaN(v)) return '-';
-  const s = (signed && v > 0 ? '+' : '') + v.toFixed(1) + '%';
-  return s;
+  return (signed && v > 0 ? '+' : '') + v.toFixed(1) + '%';
 }
 
 function getPrevQKey(qk) {
   const m = qk.match(/^(\d{2})\.([1-4])Q$/);
   if (!m) return null;
-  let y = parseInt(m[1], 10), q = parseInt(m[2], 10);
+  const y = parseInt(m[1], 10), q = parseInt(m[2], 10);
   if (q > 1) return `${String(y).padStart(2,'0')}.${q-1}Q`;
   return `${String(y-1).padStart(2,'0')}.4Q`;
 }
@@ -1792,7 +1797,7 @@ function computeModel() {
   function evalSlot(slotKey) {
     const rows = state.slots[slotKey];
     let segSumRev = 0, segSumOp = 0;
-    const segOut = rows.map((r, i) => {
+    const segOut = rows.map(r => {
       const rev = Math.max(0, Number(r.rev) || 0);
       const opm = Number(r.opm) || 0;
       const op = rev * (opm / 100);
@@ -1840,7 +1845,6 @@ function computeModel() {
     eps: calcSlots[P.fy3Key].eps
   };
 
-  // 목표주가 / Upside / Cons Gap
   const tFy = state.targetFy || String(P.fy1);
   const tAnn = rollups[tFy] || rollups[String(P.fy1)];
   const mult = Number(state.multiple) || 0;
@@ -1869,7 +1873,7 @@ function renderKPIs() {
   const fwdPerCur = (P.price > 0 && fy1A.eps > 0) ? (P.price / fy1A.eps).toFixed(1) + 'x' : '-';
   document.getElementById('kpi-grid').innerHTML = `
     <div class="kpi">
-      <span class="kpi-lbl">내 목표주가 (${state.valMethod} ${state.multiple}x · ${state.targetFy}E)</span>
+      <span class="kpi-lbl">내 목표주가 (${escHtml(state.valMethod)} ${state.multiple}x · ${state.targetFy}E)</span>
       <span class="kpi-val">${fmtPrice(c.tp)}</span>
       <span class="kpi-sub">현재가 대비 <span class="${upCls}">${fmtPct(c.upside)}</span>${P.consTP ? ` · 시장TP ${fmtPrice(P.consTP)}` : ''}</span>
     </div>
@@ -1884,7 +1888,7 @@ function renderKPIs() {
       <span class="kpi-sub">컨센 EPS ${fmtPrice((P.consAnnual[state.targetFy]||{}).eps)}</span>
     </div>
     <div class="kpi">
-      <span class="kpi-lbl">${P.fy1}E 합산 매출 · 영업이익 (${P.unit})</span>
+      <span class="kpi-lbl">${P.fy1}E 합산 매출 · 영업이익 (${escHtml(P.unit)})</span>
       <span class="kpi-val">${fmtNum(fy1A.totRev)} / ${fmtNum(fy1A.totOp)}</span>
       <span class="kpi-sub">OPM <span class="amber">${fy1A.totOpm.toFixed(1)}%</span> · ${P.fy2}E OP ${fmtNum(fy2A.totOp)} (${fy2A.totOpm.toFixed(1)}%)</span>
     </div>
@@ -2030,10 +2034,10 @@ function renderCustTable() {
 
   if (state.custSub === 'simple') {
     let html = `<table><thead><tr>
-      <th>사업부문 (${sk} ${isLocked ? '<span class="badge b-lock">확정 잠금</span>' : '<span class="badge b-est">편집 가능</span>'})</th>
-      <th>매출 (${P.unit})</th>
+      <th>사업부문 (${escHtml(sk)} ${isLocked ? '<span class="badge b-lock">확정 잠금</span>' : '<span class="badge b-est">편집 가능</span>'})</th>
+      <th>매출 (${escHtml(P.unit)})</th>
       <th>OPM (%)</th>
-      <th>영업이익 (${P.unit})</th>
+      <th>영업이익 (${escHtml(P.unit)})</th>
       <th>${isFy3 ? '직전연도 대비' : 'QoQ (%)'}</th>
       <th>YoY (%)</th>
     </tr></thead><tbody>`;
@@ -2046,7 +2050,7 @@ function renderCustTable() {
       const qoq = baseQoq.rev > 0 ? ((cur.rev - baseQoq.rev) / baseQoq.rev) * 100 : null;
       const yoy = baseYoy.rev > 0 ? ((cur.rev - baseYoy.rev) / baseYoy.rev) * 100 : null;
       html += `<tr>
-        <td><div class="seg-name">${sm.name}</div>${sm.checkpoint ? `<div class="seg-hint" title="${sm.checkpoint}">🔎 ${sm.checkpoint}</div>` : ''}</td>
+        <td><div class="seg-name">${escHtml(sm.name)}</div>${sm.checkpoint ? `<div class="seg-hint" title="${escHtml(sm.checkpoint)}">🔎 ${escHtml(sm.checkpoint)}</div>` : ''}</td>
         <td><input class="num-in" type="number" step="${revStep}" value="${Number(r.rev).toFixed(2)}" ${isLocked ? 'disabled' : ''} onchange="onSimpleEdit(${i},'rev',this.value)"></td>
         <td><input class="num-in" type="number" step="0.5" value="${Number(r.opm).toFixed(1)}" ${isLocked ? 'disabled' : ''} onchange="onSimpleEdit(${i},'opm',this.value)"></td>
         <td><b>${fmtNum(cur.op)}</b></td>
@@ -2055,7 +2059,6 @@ function renderCustTable() {
       </tr>`;
     });
 
-    // 전사 합계 행
     let prevTotRev = null, yoyTotRev = null;
     if (isFy3) {
       prevTotRev = computed.rollups[String(P.fy2)].totRev;
@@ -2063,12 +2066,738 @@ function renderCustTable() {
     } else {
       const pq = getPrevQKey(sk);
       const yq = getYoYQKey(sk);
-      prevTotRev = computed.calcSlots[pq]?.totRev ?? P.priorQBaseline[pq]?.actual_tot_rev ?? null;
-      yoyTotRev = computed.calcSlots[yq]?.totRev ?? P.priorQBaseline[yq]?.actual_tot_rev ?? null;
+      prevTotRev = (computed.calcSlots[pq] && computed.calcSlots[pq].totRev) ?? (P.priorQBaseline[pq] && P.priorQBaseline[pq].actual_tot_rev) ?? null;
+      yoyTotRev = (computed.calcSlots[yq] && computed.calcSlots[yq].totRev) ?? (P.priorQBaseline[yq] && P.priorQBaseline[yq].actual_tot_rev) ?? null;
     }
     const totQoq = prevTotRev > 0 ? ((calc.totRev - prevTotRev) / prevTotRev) * 100 : null;
-    const totYoy = yoy
-    art.update({"page_id": pid, "name": name, "ticker": ticker})
+    const totYoy = yoyTotRev > 0 ? ((calc.totRev - yoyTotRev) / yoyTotRev) * 100 : null;
+
+    html += `<tr class="tot-row">
+      <td>전사 합계 (내부거래 ${state.elimPct}% 반영)</td>
+      <td>${fmtNum(calc.totRev)}</td>
+      <td>${calc.totOpm.toFixed(1)}%</td>
+      <td>${fmtNum(calc.totOp)}</td>
+      <td class="${totQoq === null ? '' : (totQoq >= 0 ? 'pos' : 'neg')}">${fmtPct(totQoq)}</td>
+      <td class="${totYoy === null ? '' : (totYoy >= 0 ? 'pos' : 'neg')}">${fmtPct(totYoy)}</td>
+    </tr></tbody></table>`;
+    document.getElementById('cust-table-wrap').innerHTML = html;
+  } else {
+    const basis = isFy3 ? 'yoy' : state.driverBasis;
+    const basisLbl = basis === 'yoy' ? 'YoY' : 'QoQ';
+    let html = `<table><thead><tr>
+      <th>사업부문 (${escHtml(sk)} · ${basisLbl} 기준)</th>
+      <th>Q% (물량)</th>
+      <th>P% (판가)</th>
+      <th>C% (변동비)</th>
+      <th>F% (고정비)</th>
+      <th>고정비%</th>
+      <th>산출 매출</th>
+      <th>산출 OP (OPM)</th>
+    </tr></thead><tbody>`;
+
+    P.segments.forEach((sm, i) => {
+      const r = rows[i];
+      const cur = calc.seg[i];
+      const lb = sm.labels || {};
+      html += `<tr>
+        <td><div class="seg-name">${escHtml(sm.name)}</div>${sm.checkpoint ? `<div class="seg-hint" title="${escHtml(sm.checkpoint)}">🔎 ${escHtml(sm.checkpoint)}</div>` : ''}</td>
+        <td><span class="drv-lbl">${escHtml(lb.q || '물량')}</span><input class="num-in drv-in" type="number" step="0.5" value="${Number(r.q||0).toFixed(1)}" ${isLocked ? 'disabled' : ''} onchange="onDriverEdit(${i},'q',this.value)"></td>
+        <td><span class="drv-lbl">${escHtml(lb.p || '판가')}</span><input class="num-in drv-in" type="number" step="0.5" value="${Number(r.p||0).toFixed(1)}" ${isLocked ? 'disabled' : ''} onchange="onDriverEdit(${i},'p',this.value)"></td>
+        <td><span class="drv-lbl">${escHtml(lb.c || '변동비')}</span><input class="num-in drv-in" type="number" step="0.5" value="${Number(r.c||0).toFixed(1)}" ${isLocked ? 'disabled' : ''} onchange="onDriverEdit(${i},'c',this.value)"></td>
+        <td><span class="drv-lbl">${escHtml(lb.f || '고정비')}</span><input class="num-in drv-in" type="number" step="0.5" value="${Number(r.f||0).toFixed(1)}" ${isLocked ? 'disabled' : ''} onchange="onDriverEdit(${i},'f',this.value)"></td>
+        <td><input class="num-in drv-in" type="number" step="5" value="${Number(r.fixedRatio||40).toFixed(0)}" ${isLocked ? 'disabled' : ''} onchange="onDriverEdit(${i},'fixedRatio',this.value)"></td>
+        <td><b>${fmtNum(cur.rev)}</b></td>
+        <td><b>${fmtNum(cur.op)}</b> <span class="tb-sub">(${cur.opm.toFixed(1)}%)</span></td>
+      </tr>`;
+    });
+
+    html += `<tr class="tot-row">
+      <td colspan="6">전사 합계 (내부거래 ${state.elimPct}% 반영)</td>
+      <td>${fmtNum(calc.totRev)}</td>
+      <td>${fmtNum(calc.totOp)} (${calc.totOpm.toFixed(1)}%)</td>
+    </tr></tbody></table>`;
+    document.getElementById('cust-table-wrap').innerHTML = html;
+  }
+}
+
+function renderConsTable() {
+  const yrs = [String(P.fy1), String(P.fy2), String(P.fy3)];
+  let html = `<table><thead><tr>
+    <th>구분 (${escHtml(P.unit)})</th>
+    ${yrs.map(y => `<th>${y}E 컨센서스</th><th>${y}E 내 커스텀</th>`).join('')}
+  </tr></thead><tbody>`;
+  const rowDefs = [
+    ['매출액', cs => fmtNum(cs.rev), a => fmtNum(a.totRev)],
+    ['영업이익', cs => fmtNum(cs.op), a => fmtNum(a.totOp)],
+    ['OPM (%)', cs => cs.opm !== null && cs.opm !== undefined ? cs.opm.toFixed(1) + '%' : '-', a => a.totOpm.toFixed(1) + '%'],
+    ['EPS', cs => fmtPrice(cs.eps), a => fmtPrice(a.eps)]
+  ];
+  rowDefs.forEach(([lbl, fC, fM]) => {
+    html += `<tr><td><b>${lbl}</b></td>${yrs.map(y => `<td>${fC(P.consAnnual[y]||{})}</td><td class="sky">${fM(computed.rollups[y])}</td>`).join('')}</tr>`;
+  });
+  html += `</tbody></table>`;
+
+  const qKeys = Object.keys(P.consQuarterly);
+  if (qKeys.length) {
+    html += `<div style="margin-top:10px;font-size:11.5px;font-weight:700;color:#d1d5db;">📅 분기 컨센서스 vs 내 분기 추정</div>
+    <table style="margin-top:4px;"><thead><tr><th>분기</th><th>컨센 매출</th><th>내 매출</th><th>컨센 OP</th><th>내 OP</th></tr></thead><tbody>`;
+    P.forecastQKeys.forEach(qk => {
+      const cq = P.consQuarterly[qk] || {};
+      const mq = computed.calcSlots[qk];
+      html += `<tr><td><b>${qk}</b></td><td>${fmtNum(cq.rev)}</td><td class="sky">${fmtNum(mq.totRev)}</td><td>${fmtNum(cq.op)}</td><td class="sky">${fmtNum(mq.totOp)}</td></tr>`;
+    });
+    html += `</tbody></table>`;
+  }
+  document.getElementById('cons-table-wrap').innerHTML = html;
+  document.getElementById('cons-source-note').textContent = `출처: DB_Companies_Master${P.market === 'KR' ? ' + Naver Finance(FnGuide)' : ' (yfinance)'}`;
+}
+
+function onSimpleEdit(segIdx, field, val) {
+  const num = parseFloat(val);
+  if (isNaN(num)) return;
+  const r = state.slots[state.activeSlot][segIdx];
+  r[field] = num;
+  const base = getSlotBaseSeg(state.activeSlot, segIdx, state.activeSlot === P.fy3Key ? 'yoy' : state.driverBasis, computed.calcSlots, computed.rollups);
+  if (field === 'rev' && base.rev > 0) {
+    const g = ((num / base.rev) - 1) * 100;
+    r.q = Number((g * 0.5).toFixed(1));
+    r.p = Number((((1 + g/100) / Math.max(0.1, 1 + r.q/100) - 1) * 100).toFixed(1));
+  }
+  refreshAll();
+}
+
+function onDriverEdit(segIdx, field, val) {
+  const num = parseFloat(val);
+  if (isNaN(num)) return;
+  const sk = state.activeSlot;
+  const r = state.slots[sk][segIdx];
+  r[field] = num;
+  const basis = sk === P.fy3Key ? 'yoy' : state.driverBasis;
+  const base = getSlotBaseSeg(sk, segIdx, basis, computed.calcSlots, computed.rollups);
+  const qM = 1 + (Number(r.q) || 0) / 100;
+  const pM = 1 + (Number(r.p) || 0) / 100;
+  const cM = 1 + (Number(r.c) || 0) / 100;
+  const fM = 1 + (Number(r.f) || 0) / 100;
+  const fRatio = Math.max(0.05, Math.min(0.95, (Number(r.fixedRatio) || 40) / 100));
+  const newRev = Math.max(0, base.rev * qM * pM);
+  const baseCost = Math.max(0, base.rev - base.op);
+  const baseFixed = baseCost * fRatio;
+  const baseVar = baseCost - baseFixed;
+  const newOp = newRev - (baseVar * qM * cM) - (baseFixed * fM);
+  r.rev = Number(newRev.toFixed(2));
+  r.opm = newRev > 0 ? Number(((newOp / newRev) * 100).toFixed(1)) : 0;
+  refreshAll();
+}
+
+function onGlobalChange() {
+  state.valMethod = document.getElementById('in-val-method').value;
+  state.targetFy = document.getElementById('in-target-fy').value;
+  state.multiple = parseFloat(document.getElementById('in-mult').value) || state.multiple;
+  const taxVal = parseFloat(document.getElementById('in-tax').value);
+  if (!isNaN(taxVal)) state.taxRate = taxVal;
+  const elimVal = parseFloat(document.getElementById('in-elim').value);
+  if (!isNaN(elimVal)) state.elimPct = elimVal;
+  refreshAll();
+}
+
+function applyConsensusFill() {
+  const elimMult = 1 + (Number(state.elimPct) || 0) / 100;
+  const c1 = P.consAnnual[String(P.fy1)] || {};
+  const c2 = P.consAnnual[String(P.fy2)] || {};
+  const c3 = P.consAnnual[String(P.fy3)] || {};
+
+  const refQKey = P.lockedQKeys[P.lockedQKeys.length - 1];
+  const refSegs = refQKey ? state.slots[refQKey] : P.segments.map(s => ({ rev: s.base_annual_rev / 4, opm: s.default_opm }));
+  const refSumRev = refSegs.reduce((a, r) => a + (Number(r.rev) || 0), 0) || 1;
+  const segW = refSegs.map(r => (Number(r.rev) || 0) / refSumRev);
+
+  function fillQuarterFromTot(qk, targetTotRev, targetTotOp) {
+    const grossRev = Math.max(0.1, targetTotRev / Math.max(0.5, elimMult));
+    const curRows = state.slots[qk];
+    const revs = segW.map(w => grossRev * w);
+    const baseOps = revs.map((rv, i) => rv * ((Number(refSegs[i].opm) || 10) / 100));
+    const baseOpSum = baseOps.reduce((a, b) => a + b, 0);
+    const deltaOp = (targetTotOp !== null && targetTotOp !== undefined) ? (targetTotOp - baseOpSum) : 0;
+    revs.forEach((rv, i) => {
+      const op_i = baseOps[i] + deltaOp * segW[i];
+      curRows[i].rev = Number(rv.toFixed(2));
+      curRows[i].opm = rv > 0 ? Number(Math.max(-50, Math.min(85, (op_i / rv) * 100)).toFixed(1)) : 0;
+    });
+  }
+
+  const fy1RemKeys = P.forecastQKeys.filter(k => k.startsWith(String(P.fy1).slice(-2) + '.'));
+  if (fy1RemKeys.length && c1.rev) {
+    let lockedRev = 0, lockedOp = 0;
+    P.lockedQKeys.forEach(qk => {
+      const s = computed.calcSlots[qk];
+      lockedRev += s.totRev;
+      lockedOp += s.totOp;
+    });
+    const remRev = Math.max(0.1, c1.rev - lockedRev);
+    const remOp = c1.op !== null && c1.op !== undefined ? (c1.op - lockedOp) : null;
+    const wArr = fy1RemKeys.map(qk => (P.consQuarterly[qk]?.rev) || P.seasonality[parseInt(qk.split('.')[1][0],10)-1] || 0.25);
+    const wSum = wArr.reduce((a, b) => a + b, 0) || 1;
+    fy1RemKeys.forEach((qk, idx) => {
+      const f = wArr[idx] / wSum;
+      fillQuarterFromTot(qk, remRev * f, remOp !== null ? remOp * f : null);
+    });
+  }
+
+  const fy2Keys = P.forecastQKeys.filter(k => k.startsWith(String(P.fy2).slice(-2) + '.'));
+  if (fy2Keys.length && (c2.rev || c1.rev)) {
+    const fy2TotRev = c2.rev || (c1.rev * 1.12);
+    const fy2TotOp = c2.op !== null && c2.op !== undefined ? c2.op : (c1.op ? c1.op * 1.15 : null);
+    const wArr = fy2Keys.map((qk, idx) => (P.consQuarterly[qk]?.rev) || P.seasonality[idx] || 0.25);
+    const wSum = wArr.reduce((a, b) => a + b, 0) || 1;
+    fy2Keys.forEach((qk, idx) => {
+      const f = wArr[idx] / wSum;
+      fillQuarterFromTot(qk, fy2TotRev * f, fy2TotOp !== null ? fy2TotOp * f : null);
+    });
+  }
+
+  const fy3TotRev = c3.rev || ((c2.rev || c1.rev || 100) * 1.05);
+  const fy3TotOp = c3.op !== null && c3.op !== undefined ? c3.op : ((c2.op || c1.op || 10) * 1.03);
+  fillQuarterFromTot(P.fy3Key, fy3TotRev, fy3TotOp);
+
+  refreshAll();
+  showToast('⚡ 확정 분기는 유지하고 잔여 분기·연간을 컨센서스 기준으로 채웠습니다.');
+}
+
+function copyNotionMarkdown() {
+  const c = computed;
+  const r1 = c.rollups[String(P.fy1)], r2 = c.rollups[String(P.fy2)], r3 = c.rollups[String(P.fy3)];
+  const lines = [
+    `### 📈 ${P.name} (${P.ticker}) 이익 추정 요약 (단위: ${P.unit})`,
+    `- **상단 DB 입력값:** \`Val_Method=${state.valMethod}\` | \`My_EPS_FY1=${P.currency === 'KRW' ? Math.round(r1.eps) : r1.eps.toFixed(2)}\` | \`Target_Multiple=${state.multiple}\` | **목표주가 ${fmtPrice(c.tp)}** (상승여력 ${fmtPct(c.upside)}, Cons Gap ${fmtPct(c.consGap)})`,
+    ``,
+    `| 연간 합산 | ${P.fy1}E (합산) | ${P.fy2}E (합산) | ${P.fy3}E |`,
+    `| :--- | :---: | :---: | :---: |`,
+    `| **전사 매출** | ${fmtNum(r1.totRev)} | ${fmtNum(r2.totRev)} | ${fmtNum(r3.totRev)} |`,
+    `| **전사 영업이익 (OPM)** | ${fmtNum(r1.totOp)} (${r1.totOpm.toFixed(1)}%) | ${fmtNum(r2.totOp)} (${r2.totOpm.toFixed(1)}%) | ${fmtNum(r3.totOp)} (${r3.totOpm.toFixed(1)}%) |`,
+    `| **추정 EPS** | ${fmtPrice(r1.eps)} | ${fmtPrice(r2.eps)} | ${fmtPrice(r3.eps)} |`,
+    ``,
+    `| 분기 추이 | ${Q_SLOTS.map(k => P.lockedQKeys.includes(k) ? k+'(A)' : k+'(E)').join(' | ')} |`,
+    `| :--- | ${Q_SLOTS.map(() => ':---:').join(' | ')} |`,
+    `| **전사 매출** | ${Q_SLOTS.map(k => fmtNum(c.calcSlots[k].totRev)).join(' | ')} |`,
+    `| **전사 OP** | ${Q_SLOTS.map(k => fmtNum(c.calcSlots[k].totOp)).join(' | ')} |`,
+    `| **OPM(%)** | ${Q_SLOTS.map(k => c.calcSlots[k].totOpm.toFixed(1)+'%').join(' | ')} |`
+  ];
+  const mdText = lines.join('\n');
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(mdText).then(() => {
+      showToast('📋 노션 표(연간 합산 + 분기 추이)가 클립보드에 복사되었습니다!');
+    }).catch(() => fallbackCopy(mdText));
+  } else {
+    fallbackCopy(mdText);
+  }
+}
+
+function fallbackCopy(text) {
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    document.body.removeChild(ta);
+    showToast('📋 노션 표가 클립보드에 복사되었습니다!');
+  } catch (e) {
+    showToast('브라우저 클립보드 권한이 차단되었습니다.');
+  }
+}
+
+function setMode(m) { state.mode = m; refreshAll(); }
+function setChartScope(s) { state.chartScope = s; refreshAll(); }
+function setRightMetric(m) { state.rightMetric = m; refreshAll(); }
+function setCustSub(s) { state.custSub = s; refreshAll(); }
+function setDriverBasis(b) { state.driverBasis = b; refreshAll(); }
+function setActiveSlot(sk) { state.activeSlot = sk; refreshAll(); }
+function toggleUnlockActuals() { state.actualsUnlocked = !state.actualsUnlocked; refreshAll(); }
+function resetState() {
+  localStorage.removeItem(STORAGE_KEY);
+  state = defaultState();
+  syncControlsFromState();
+  refreshAll();
+  showToast('↺ 공시 초기값으로 복원했습니다.');
+}
+
+function syncControlsFromState() {
+  document.getElementById('hdr-title').textContent = `📈 ${P.name} (${P.ticker}) 향후 이익 추정 시뮬레이터`;
+  document.getElementById('hdr-sub').textContent = `현재가 ${fmtPrice(P.price)} · 단위 ${P.unit} · 확정분기 ${P.lockedQKeys.join(', ') || '없음'}`;
+  const selFy = document.getElementById('in-target-fy');
+  selFy.innerHTML = [P.fy1, P.fy2, P.fy3].map(y => `<option value="${y}">${y}E</option>`).join('');
+  document.getElementById('in-val-method').value = state.valMethod;
+  selFy.value = state.targetFy;
+  document.getElementById('in-mult').value = state.multiple;
+  document.getElementById('in-tax').value = state.taxRate;
+  document.getElementById('in-elim').value = state.elimPct;
+}
+
+function refreshAll() {
+  saveState();
+  computed = computeModel();
+
+  document.getElementById('btn-mode-cons').classList.toggle('active', state.mode === 'cons');
+  document.getElementById('btn-mode-cust').classList.toggle('active', state.mode === 'cust');
+  document.getElementById('panel-cons').classList.toggle('hidden', state.mode !== 'cons');
+  document.getElementById('panel-cust').classList.toggle('hidden', state.mode !== 'cust');
+
+  ['l', 'r'].forEach(side => {
+    document.getElementById(`scope-ann-${side}`).classList.toggle('active', state.chartScope === 'annual');
+    document.getElementById(`scope-qtr-${side}`).classList.toggle('active', state.chartScope === 'quarterly');
+  });
+  ['op', 'opm', 'eps'].forEach(m => {
+    document.getElementById(`rm-${m}`).classList.toggle('active', state.rightMetric === m);
+  });
+  document.getElementById('sub-simple').classList.toggle('active', state.custSub === 'simple');
+  document.getElementById('sub-driver').classList.toggle('active', state.custSub === 'driver');
+  document.getElementById('drv-basis-wrap').classList.toggle('hidden', state.custSub !== 'driver' || state.activeSlot === P.fy3Key);
+  document.getElementById('basis-qoq').classList.toggle('active', state.driverBasis === 'qoq');
+  document.getElementById('basis-yoy').classList.toggle('active', state.driverBasis === 'yoy');
+
+  renderKPIs();
+  renderCharts();
+  renderSlotBar();
+  renderRollupBar();
+  renderCustTable();
+  renderConsTable();
+}
+
+syncControlsFromState();
+refreshAll();
+window.addEventListener('resize', () => {
+  Plotly.Plots.resize('plot-rev');
+  Plotly.Plots.resize('plot-prof');
+});
+</script>
+</body>
+</html>
+"""
+
+
+def render_forecast_html(payload: dict, out_path: Path, ts_ver: str) -> None:
+    html_out = (
+        FORECAST_HTML_TEMPLATE
+        .replace("__TS_VER__", ts_ver)
+        .replace("__PAYLOAD_JSON__", json.dumps(payload, ensure_ascii=False))
+    )
+    out_path.write_text(html_out, encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# 4. 노션 블록 조립 & 배포 확인 후 안전 교체
+# ---------------------------------------------------------------------------
+def b_heading(level: int, text: str) -> dict:
+    key = f"heading_{level}"
+    return {
+        "object": "block",
+        "type": key,
+        key: {"rich_text": [{"type": "text", "text": {"content": str(text or "")[:1800]}}], "color": "default"},
+    }
+
+
+def b_para(text: str, color: str = "default", italic: bool = False, bold: bool = False) -> dict:
+    return {
+        "object": "block",
+        "type": "paragraph",
+        "paragraph": {
+            "rich_text": [{
+                "type": "text",
+                "text": {"content": str(text or "")[:1800]},
+                "annotations": {"italic": italic, "bold": bold, "color": color},
+            }]
+        },
+    }
+
+
+def b_bullet(text: str) -> dict:
+    return {
+        "object": "block",
+        "type": "bulleted_list_item",
+        "bulleted_list_item": {"rich_text": [{"type": "text", "text": {"content": str(text or "")[:1800]}}]},
+    }
+
+
+def b_toggle(title: str, children: list[dict]) -> dict:
+    return {
+        "object": "block",
+        "type": "toggle",
+        "toggle": {
+            "rich_text": [{"type": "text", "text": {"content": str(title or "")[:1800]}}],
+            "children": children[:95],
+        },
+    }
+
+
+def b_divider() -> dict:
+    return {"object": "block", "type": "divider", "divider": {}}
+
+
+def b_embed(url: str) -> dict:
+    return {"object": "block", "type": "embed", "embed": {"url": url}}
+
+
+def b_columns(cols: list[list[dict]]) -> dict:
+    return {
+        "object": "block",
+        "type": "column_list",
+        "column_list": {
+            "children": [{"object": "block", "type": "column", "column": {"children": c}} for c in cols]
+        },
+    }
+
+
+def b_raw_table(periods: list[str], data: dict) -> dict:
+    unit = data.get("unit", "")
+    header = [f"구분 ({unit})"] + periods
+    rows = [header]
+    rows.append(["전사 매출"] + [str(v) if v is not None else "-" for v in data["total"]["revenue"]])
+    if any(v is not None for v in data["total"]["op"]):
+        rows.append(["전사 영업이익"] + [str(v) if v is not None else "-" for v in data["total"]["op"]])
+    for seg in data.get("segments", []) or []:
+        rows.append([f"[대] {seg['name']} 매출"] + [str(v) if v is not None else "-" for v in seg["revenue"]])
+        if any(v is not None for v in seg.get("op", [])):
+            rows.append([f"[대] {seg['name']} OP"] + [str(v) if v is not None else "-" for v in seg["op"]])
+        for sub in seg.get("sub_segments", []) or []:
+            rows.append([f"  └ {sub['name']}"] + [str(v) if v is not None else "-" for v in sub["revenue"]])
+
+    width = len(header)
+    table_rows = []
+    for r in rows[:95]:
+        padded = (r + ["-"] * width)[:width]
+        table_rows.append({
+            "object": "block",
+            "type": "table_row",
+            "table_row": {"cells": [[{"type": "text", "text": {"content": str(cell)[:120]}}] for cell in padded]},
+        })
+    return {
+        "object": "block",
+        "type": "table",
+        "table": {"table_width": width, "has_column_header": True, "has_row_header": True, "children": table_rows},
+    }
+
+
+def block_plain_text(blk: dict) -> str:
+    btype = blk.get("type")
+    if not btype or btype not in blk:
+        return ""
+    return "".join(t.get("plain_text", "") for t in blk[btype].get("rich_text", []))
+
+
+def replace_auto_segment_section(
+    page_id: str,
+    main_blocks: list[dict],
+    toggle_title: str,
+    raw_table_block: dict,
+    end_marker_block: dict,
+) -> None:
+    children = []
+    cursor = None
+    while True:
+        q = f"?page_size=100{f'&start_cursor={cursor}' if cursor else ''}"
+        res = notion_request("GET", f"https://api.notion.com/v1/blocks/{page_id}/children{q}")
+        children.extend(res.get("results", []))
+        if not res.get("has_more"):
+            break
+        cursor = res.get("next_cursor")
+
+    start_idx = next((i for i, b in enumerate(children) if MARKER_START in block_plain_text(b)), None)
+    end_idx = next((i for i, b in enumerate(children) if MARKER_END in block_plain_text(b)), None)
+
+    if start_idx is not None and end_idx is not None and end_idx >= start_idx:
+        for b in children[start_idx : end_idx + 1]:
+            notion_request("DELETE", f"https://api.notion.com/v1/blocks/{b['id']}")
+            time.sleep(0.15)
+
+    for i in range(0, len(main_blocks), 50):
+        notion_request(
+            "PATCH",
+            f"https://api.notion.com/v1/blocks/{page_id}/children",
+            {"children": main_blocks[i : i + 50]},
+        )
+        time.sleep(0.25)
+
+    tail_res = notion_request(
+        "PATCH",
+        f"https://api.notion.com/v1/blocks/{page_id}/children",
+        {
+            "children": [
+                {
+                    "object": "block",
+                    "type": "toggle",
+                    "toggle": {"rich_text": [{"type": "text", "text": {"content": toggle_title[:1800]}}]},
+                },
+                end_marker_block,
+            ]
+        },
+    )
+    toggle_id = tail_res["results"][0]["id"]
+    notion_request(
+        "PATCH",
+        f"https://api.notion.com/v1/blocks/{toggle_id}/children",
+        {"children": [raw_table_block]},
+    )
+
+
+def wait_for_pages_live(urls: list[str], ts_ver: str, timeout_sec: int = 120) -> None:
+    check_urls = [u for u in urls if u]
+    if not check_urls:
+        return
+    print(f"[WAIT] Checking GitHub Pages live ({len(check_urls)} file(s))...")
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        all_ok = True
+        for u in check_urls:
+            try:
+                r = requests.get(u, timeout=10, headers={"Cache-Control": "no-cache"})
+                if not (r.status_code == 200 and f"ver:{ts_ver}" in r.text):
+                    all_ok = False
+                    break
+            except Exception:
+                all_ok = False
+                break
+        if all_ok:
+            print("[WAIT] GitHub Pages deployment confirmed (200 OK for all charts).")
+            return
+        time.sleep(5)
+    print("[WARN] GitHub Pages wait timed out; proceeding with Notion update.")
+
+
+def build_company_artifacts(
+    name: str,
+    market: str,
+    ticker: str,
+    currency: str,
+    company_props: dict,
+    data: dict,
+    fin_hist: dict,
+    naver_cons: dict | None,
+    source_label: str,
+    val_status: str,
+    pages_base: str,
+) -> dict:
+    periods = data["periods"]
+    unit = data.get("unit", "")
+    prefix = f"{market}_{ticker}"
+    ts_ver = datetime.now(KST).strftime("%Y%m%d%H%M%S")
+    palette = ["#e07a5f", "#81b29a", "#f2cc8f", "#60a5fa", "#c084fc", "#f472b6"]
+    probe_urls: list[str] = []
+
+    # 1) 전사 2단 차트
+    op_tabs = [{"label": "OP", "values": data["total"]["op"], "unit": unit, "color": "#f2cc8f"}]
+    if any(v is not None for v in data["total"]["opm"]):
+        op_tabs.append({"label": "OPM", "values": data["total"]["opm"], "unit": "%", "color": "#81b29a"})
+    overview_cards = [
+        {"title": f"전사 매출 ({unit})", "tabs": [{"label": "Rev", "values": data["total"]["revenue"], "unit": unit, "color": "#e07a5f"}]},
+        {"title": f"전사 영업이익 ({unit} / %)", "tabs": op_tabs},
+    ]
+    render_overview_html(overview_cards, periods, SEG_DIR / f"{prefix}_overview.html", ts_ver)
+    overview_url = f"{pages_base}/segments/{prefix}_overview.html?v={ts_ver}"
+    probe_urls.append(overview_url)
+
+    blocks: list[dict] = [
+        b_para(f"⚙️ 사업구조 자동분석 {MARKER_START}", color="gray", italic=True),
+        b_heading(2, "• 기업 개요"),
+        b_heading(3, "• 사업구조"),
+        b_para(data.get("business_summary", "")),
+        b_embed(overview_url),
+    ]
+
+    # 2) 사업부별 계층 차트 + 해설 불릿 + 공시 P&L 동인 토글
+    for idx, seg in enumerate(data.get("segments", []) or []):
+        col = palette[idx % len(palette)]
+        p_tabs = [
+            {"label": "Rev", "values": seg["revenue"], "unit": unit, "color": col},
+            {"label": "비중", "values": seg["share"], "unit": "%", "color": "#94a3b8"},
+        ]
+        if any(v is not None for v in seg.get("op", [])):
+            p_tabs.append({"label": "OP", "values": seg["op"], "unit": unit, "color": "#f2cc8f"})
+        if any(v is not None for v in seg.get("opm", [])):
+            p_tabs.append({"label": "OPM", "values": seg["opm"], "unit": "%", "color": "#81b29a"})
+        parent_card = {"title": f"{seg['name']} ({unit})", "tabs": p_tabs}
+
+        child_cards = []
+        subs = seg.get("sub_segments") or []
+        for j, sub in enumerate(subs):
+            s_tabs = [
+                {"label": "Rev", "values": sub["revenue"], "unit": unit, "color": palette[(idx + j + 2) % len(palette)]},
+                {"label": "비중", "values": sub["share"], "unit": "%", "color": "#94a3b8"},
+            ]
+            if any(v is not None for v in sub.get("op", [])):
+                s_tabs.append({"label": "OP", "values": sub["op"], "unit": unit, "color": "#f2cc8f"})
+            child_cards.append({"title": f"{sub['name']} ({unit})", "tabs": s_tabs})
+
+        seg_fname = f"{prefix}_seg_{idx}.html"
+        render_segment_hierarchy_html(parent_card, child_cards, periods, SEG_DIR / seg_fname, ts_ver)
+        seg_url = f"{pages_base}/segments/{seg_fname}?v={ts_ver}"
+        probe_urls.append(seg_url)
+
+        blocks.append(b_divider())
+        blocks.append(b_heading(3, f"{idx + 1}. {seg['name']}"))
+        blocks.append(b_embed(seg_url))
+
+        for b_txt in (seg.get("bullets") or [])[:4]:
+            blocks.append(b_bullet(b_txt))
+
+        if len(subs) >= 2:
+            sub_cols = []
+            for sub in subs:
+                cell = [b_para(f"└ {sub['name']}", bold=True)]
+                cell.extend([b_bullet(t) for t in (sub.get("bullets") or [])[:3]] or [b_bullet("공시 세부 항목 참고")])
+                sub_cols.append(cell)
+            blocks.append(b_columns(sub_cols))
+        elif len(subs) == 1:
+            sub = subs[0]
+            blocks.append(b_para(f"└ {sub['name']}", bold=True))
+            for t in (sub.get("bullets") or [])[:3]:
+                blocks.append(b_bullet(t))
+
+        if seg.get("key_checkpoint"):
+            blocks.append(b_para(f"🔎 핵심 체크포인트: {seg['key_checkpoint']}", color="blue", bold=True))
+
+        drv_children: list[dict] = []
+        if seg.get("revenue_drivers"):
+            drv_children.append(b_para("📈 매출 변동 요인 (P × Q · 제품믹스 · 가격/수요 · 수주/Capa)", bold=True))
+            drv_children.extend(b_bullet(t) for t in seg["revenue_drivers"])
+        if seg.get("margin_drivers"):
+            drv_children.append(b_para("💰 영업이익 · 마진 변동 요인 (원가 · 고정비 · 가동률 · 판관비/R&D · 환율)", bold=True))
+            drv_children.extend(b_bullet(t) for t in seg["margin_drivers"])
+        if seg.get("capex_supply_risks"):
+            drv_children.append(b_para("🏭 투자(CAPEX) · 공급망 · 주요 리스크", bold=True))
+            drv_children.extend(b_bullet(t) for t in seg["capex_supply_risks"])
+        if drv_children:
+            blocks.append(b_toggle(f"🔍 {seg['name']} 매출 · 영업이익 핵심 동인 상세 (공시 기반)", drv_children))
+
+    # 3) 하이브리드 분기-연간 이익 추정 시뮬레이터
+    forecast_payload = build_forecast_payload(
+        name, market, ticker, currency, company_props, data, fin_hist, naver_cons
+    )
+    forecast_fname = f"{prefix}_forecast.html"
+    render_forecast_html(forecast_payload, SEG_DIR / forecast_fname, ts_ver)
+    forecast_url = f"{pages_base}/segments/{forecast_fname}?v={ts_ver}"
+    probe_urls.append(forecast_url)
+
+    blocks.append(b_divider())
+    blocks.append(b_heading(2, "• 향후 이익 추정 시뮬레이터 (분기-연간 하이브리드)"))
+    blocks.append(b_embed(forecast_url))
+    blocks.append(b_divider())
+
+    toggle_title = f"📊 사업부별 원천 수치 표 ({val_status})"
+    raw_table = b_raw_table(periods, data)
+    note_str = f" | 메모: {data.get('notes', '')}" if data.get("notes") else ""
+    end_marker = b_para(
+        f"자동 갱신: {datetime.now(KST).strftime('%Y-%m-%d %H:%M KST')} | 출처: {source_label}{note_str} {MARKER_END}",
+        color="gray",
+        italic=True,
+    )
+    return {
+        "ts_ver": ts_ver,
+        "probe_urls": probe_urls,
+        "main_blocks": blocks,
+        "toggle_title": toggle_title,
+        "raw_table": raw_table,
+        "end_marker": end_marker,
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Auto-build segment charts, P&L drivers & hybrid quarterly-annual simulator.")
+    parser.add_argument("--ticker", default="", help="특정 티커만 실행 (예: 005930 또는 NVDA)")
+    parser.add_argument("--stage", default="Research", help="티커 미지정 시 대상 Stage (기본: Research)")
+    parser.add_argument("--start-year", type=int, default=2020, help="시계열 시작 연도 (기본: 2020)")
+    parser.add_argument("--prepare-manifest", default="", help="HTML 생성 후 노션 반영 대기 매니페스트 경로 저장")
+    parser.add_argument("--apply-manifest", default="", help="GitHub Pages 배포 확인 후 매니페스트를 노션에 반영")
+    args = parser.parse_args()
+
+    if args.apply_manifest:
+        mpath = Path(args.apply_manifest)
+        if not mpath.exists():
+            print("[INFO] No manifest file found; nothing to apply.")
+            return
+        items = json.loads(mpath.read_text(encoding="utf-8"))
+        if not items:
+            print("[INFO] Manifest is empty.")
+            return
+        all_urls = [u for it in items for u in it.get("probe_urls", [])]
+        wait_for_pages_live(all_urls, items[-1]["ts_ver"], timeout_sec=120)
+        for it in items:
+            replace_auto_segment_section(
+                it["page_id"], it["main_blocks"], it["toggle_title"], it["raw_table"], it["end_marker"]
+            )
+            print(f"[NOTION OK] {it['name']} ({it['ticker']})")
+            time.sleep(0.4)
+        return
+
+    comp_db_id = clean_notion_id(COMPANIES_DB_ID)
+    fin_db_id = clean_notion_id(FINANCIALS_DB_ID)
+    pages_base = get_pages_base_url()
+    gemini_models = resolve_gemini_models()
+
+    companies = query_all_pages(comp_db_id)
+    target_ticker = args.ticker.strip().upper()
+    targets = []
+    for p in companies:
+        pr = p["properties"]
+        tk = get_text(pr, "Ticker").upper()
+        stg = get_text(pr, "Stage")
+        if target_ticker:
+            if tk == target_ticker or (tk.isdigit() and target_ticker.isdigit() and tk.zfill(6) == target_ticker.zfill(6)):
+                targets.append(p)
+        elif stg == args.stage:
+            targets.append(p)
+
+    print(f"[INFO] Hybrid Segment+Forecast sync targets={len(targets)} | StartYear={args.start_year} | Models={gemini_models[:4]}")
+    if not targets:
+        print(f"[ERROR] No matching company found (ticker='{target_ticker}', stage='{args.stage}')")
+        sys.exit(1)
+
+    manifest_items = []
+    errors = 0
+
+    for p in targets:
+        pid = p["id"]
+        pr = p["properties"]
+        name = get_text(pr, "Company")
+        market = get_text(pr, "Market").upper()
+        ticker = get_text(pr, "Ticker").strip()
+        filing_id = get_text(pr, "Filing_ID").strip()
+        bm_type = get_text(pr, "BM_Type").strip()
+        currency = get_text(pr, "Currency").upper() or ("KRW" if market == "KR" else "USD")
+
+        if not filing_id or market not in ("KR", "US"):
+            print(f"[SKIP] {name}: Filing_ID or Market missing")
+            continue
+
+        try:
+            print(f"[RUN] {name} ({market}:{ticker}) | Filing_ID={filing_id} | BM={bm_type or 'N/A'}")
+            if market == "KR":
+                num_text, drv_text, source_label = collect_kr_filing_context(filing_id, start_year=args.start_year)
+                naver_cons = fetch_naver_consensus(ticker)
+            else:
+                num_text, drv_text, source_label = collect_us_filing_context(filing_id, start_year=args.start_year)
+                naver_cons = None
+
+            fin_hist = fetch_company_financials_history(fin_db_id, pid, currency, start_year=args.start_year)
+            raw_json = extract_segments_with_gemini(
+                name, market, currency, num_text, fin_hist, gemini_models, start_year=args.start_year
+            )
+            norm_data, val_status = normalize_and_validate(raw_json, fin_hist, currency, start_year=args.start_year)
+
+            if drv_text.strip():
+                try:
+                    drv_json = extract_segment_drivers_with_gemini(
+                        name, market, bm_type, norm_data, drv_text, gemini_models
+                    )
+                    merge_driver_insights(norm_data, drv_json)
+                except Exception as drv_e:
+                    print(f"  -> [WARN] Step 2 driver deep-dive skipped for {name}: {drv_e}")
+
+            art = build_company_artifacts(
+                name, market, ticker, currency, pr, norm_data, fin_hist, naver_cons, source_label, val_status, pages_base
+            )
+            art.update({"page_id": pid, "name": name, "ticker": ticker})
 
             if args.prepare_manifest:
                 manifest_items.append(art)
