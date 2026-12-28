@@ -4,13 +4,15 @@ on:
   workflow_dispatch:
     inputs:
       ticker:
-        description: "특정 티커만 실행 (예: 005930 또는 NVDA / 비우면 Stage 전체)"
+        description: "특정 티커만 실행 (비워두면 Stage 대상 전체 실행, 예: RGTI, 005930)"
         required: false
         default: ""
+        type: string
       stage:
-        description: "티커 미입력 시 대상 Stage"
+        description: "티커 미지정 시 대상 Stage"
         required: false
         default: "Research"
+        type: string
 
 permissions:
   contents: write
@@ -31,7 +33,9 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: 1. Extract segments & build interactive HTML dashboards
+        timeout-minutes: 8
         env:
+          PYTHONUNBUFFERED: "1"
           NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
           NOTION_COMPANIES_DB_ID: ${{ secrets.NOTION_COMPANIES_DB_ID }}
           NOTION_FINANCIALS_DB_ID: ${{ secrets.NOTION_FINANCIALS_DB_ID }}
@@ -39,20 +43,27 @@ jobs:
           SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
-          python sync_segments.py \
-            --ticker "${{ github.event.inputs.ticker }}" \
-            --stage "${{ github.event.inputs.stage }}" \
+          python -u sync_segments.py \
+            --ticker "${{ inputs.ticker }}" \
+            --stage "${{ inputs.stage }}" \
             --prepare-manifest /tmp/seg_manifest.json
 
       - name: 2. Commit and push segment charts to GitHub Pages
         run: |
           git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add docs/segments/
-          git diff --staged --quiet || (git commit -m "chore: update interactive segment charts" && git push)
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/segments
+          if git diff --cached --quiet; then
+            echo "No segment chart changes to commit."
+          else
+            git commit -m "chore: update segment charts"
+            git push
+          fi
 
       - name: 3. Wait for GitHub Pages live & publish to Notion
+        timeout-minutes: 5
         env:
+          PYTHONUNBUFFERED: "1"
           NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
           NOTION_COMPANIES_DB_ID: ${{ secrets.NOTION_COMPANIES_DB_ID }}
           NOTION_FINANCIALS_DB_ID: ${{ secrets.NOTION_FINANCIALS_DB_ID }}
@@ -60,4 +71,4 @@ jobs:
           SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
-          python sync_segments.py --apply-manifest /tmp/seg_manifest.json
+          python -u sync_segments.py --apply-manifest /tmp/seg_manifest.json
