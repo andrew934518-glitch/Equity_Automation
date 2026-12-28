@@ -21,6 +21,11 @@ try:
 except ImportError:
     BeautifulSoup = None
 
+try:
+    import yfinance as yf
+except ImportError:
+    yf = None
+
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
 NOTION_TOKEN = os.environ["NOTION_TOKEN"].strip()
@@ -511,6 +516,80 @@ def collect_kr_filings(corp_code: str, start_year: int = 2020) -> tuple[list[dic
     return filings_out, "\n\n".join(drv_parts)[:85000], ", ".join(labels)
 
 
+def _detect_6k_quarter_earnings(txt: str, filing_dt: str, target_fy: int) -> int | None:
+    """6-K 본문에서 target_fy(FY1)의 1~3분기 실적 보도자료/재무제표 여부를 판별해 분기(1~3) 반환."""
+    if not txt or len(txt) < 1200 or not has_numeric_table(txt):
+        return None
+    head = txt[:18000].lower()
+    if "revenue" not in head:
+        return None
+    if not any(k in head for k in ("operating income", "operating loss", "adjusted ebitda", "net income", "net loss", "gross profit")):
+        return None
+
+    fy_s = str(target_fy)
+    fy2 = fy_s[-2:]
+    q_patterns = [
+        (3, [
+            rf"(?:three|nine)\s+months\s+ended\s+september\s+30,?\s*{fy_s}",
+            rf"third\s+quarter\s+(?:of\s+)?{fy_s}",
+            rf"\b(?:q3|3q)\s*['’]?{fy2}\b",
+            rf"\b(?:q3|3q)\s+{fy_s}\b",
+            rf"{fy_s}\s+third\s+quarter",
+        ]),
+        (2, [
+            rf"(?:three|six)\s+months\s+ended\s+june\s+30,?\s*{fy_s}",
+            rf"second\s+quarter\s+(?:of\s+)?{fy_s}",
+            rf"\b(?:q2|2q)\s*['’]?{fy2}\b",
+            rf"\b(?:q2|2q)\s+{fy_s}\b",
+            rf"{fy_s}\s+second\s+quarter",
+        ]),
+        (1, [
+            rf"three\s+months\s+ended\s+march\s+31,?\s*{fy_s}",
+            rf"first\s+quarter\s+(?:of\s+)?{fy_s}",
+            rf"\b(?:q1|1q)\s*['’]?{fy2}\b",
+            rf"\b(?:q1|1q)\s+{fy_s}\b",
+            rf"{fy_s}\s+first\s+quarter",
+        ]),
+    ]
+    for qn, pats in q_patterns:
+        if any(re.search(p, head) for p in pats):
+            return qn
+    return None
+
+
+def _pick_6k_earnings_exhibit(cik_int: str, acc: str, primary_doc: str) -> str:
+    """6-K 제출 폴더 index.json에서 실제 실적 발표 HTML(Ex-99.1 등) 문서를 우선 선택."""
+    acc_nd = acc.replace("-", "")
+    idx_url = f"https://www.sec.gov/Archives/edgar/data/{cik_int}/{acc_nd}/index.json"
+    try:
+        r = requests.get(idx_url, headers=SEC_HEADERS, timeout=15)
+        if r.status_code == 200:
+            items = (r.json().get("directory") or {}).get("item") or []
+            cands = []
+            for it in items:
+                nm = str(it.get("name", ""))
+                low = nm.lower()
+                if not low.endswith((".htm", ".html")):
+                    continue
+                if any(skip in low for skip in ("-index.htm", "xsl", "r1.htm", "r2.htm", "financial_report")):
+                    continue
+                sz = int(safe_float(it.get("size")) or 0)
+                if sz < 6000 or sz > 12_000_000:
+                    continue
+                score = sz
+                if any(k in low for k in ("99", "earn", "result", "release", "q1", "q2", "q3", "quarter", "fin")):
+                    score += 5_000_000
+                if nm == primary_doc:
+                    score -= 1_000_000
+                cands.append((score, nm))
+            if cands:
+                cands.sort(key=lambda x: x[0], reverse=True)
+                return cands[0][1]
+    except Exception:
+        pass
+    return primary_doc
+
+
 def collect_us_filings(cik: str, start_year: int = 2020) -> tuple[list[dict], str, str]:
     cik10 = cik.zfill(10)
     cik_int = str(int(cik10))
@@ -519,6 +598,7 @@ def collect_us_filings(cik: str, start_year: int = 2020) -> tuple[list[dict], st
 
     annual_by_yr: dict[int, tuple[str, str, str, str]] = {}
     quarterlies: list[tuple[str, str, str, str]] = []
+    six_ks: list[tuple[str, str, str, str]] = []
     for form, dt, acc, doc in zip(
         recent.get("form", []),
         recent.get("filingDate", []),
@@ -531,40 +611,86 @@ def collect_us_filings(cik: str, start_year: int = 2020) -> tuple[list[dict], st
                 annual_by_yr[fy] = (form, dt, acc, doc)
         elif form == "10-Q":
             quarterlies.append((form, dt, acc, doc))
+        elif form == "6-K":
+            six_ks.append((form, dt, acc, doc))
 
     yrs_desc = sorted(annual_by_yr.keys(), reverse=True)
+    latest_ann_yr = yrs_desc[0] if yrs_desc else (datetime.now(KST).year - 1)
     latest_ann_dt = annual_by_yr[yrs_desc[0]][1] if yrs_desc else ""
-    chosen: list[tuple[tuple[str, str, str, str], bool, str, int]] = []
+    latest_ann_form = annual_by_yr[yrs_desc[0]][0] if yrs_desc else ""
+    fy1 = latest_ann_yr + 1
+
+    # (item_tuple, include_drv, kind, fy, q_num, preloaded_txt)
+    chosen: list[tuple[tuple[str, str, str, str], bool, str, int, int, str | None]] = []
 
     recent_qs = [q for q in quarterlies if not latest_ann_dt or q[1] > latest_ann_dt][:3]
     for idx_q, q in enumerate(recent_qs):
-        fy_q = (yrs_desc[0] + 1) if yrs_desc else int(q[1][:4])
-        chosen.append((q, idx_q == 0, "interim", fy_q))
+        q_est = max(1, min(3, len(recent_qs) - idx_q))
+        chosen.append((q, idx_q == 0, "interim", fy1, q_est, None))
+
+    # 20-F 외국법인(FPI: NBIS, TSM, ASML 등)은 10-Q가 없으므로 6-K 분기 실적 공시를 자동 탐색
+    if not recent_qs and (latest_ann_form == "20-F" or six_ks):
+        fy1_six_ks = [x for x in six_ks if x[1] >= f"{fy1}-03-20"][:20]
+        found_6k_by_q: dict[int, tuple[tuple[str, str, str, str], str]] = {}
+        checked_cnt = 0
+        for form, dt, acc, doc in fy1_six_ks:
+            if len(found_6k_by_q) >= 3 or checked_cnt >= 12:
+                break
+            best_doc = _pick_6k_earnings_exhibit(cik_int, acc, doc)
+            if not best_doc:
+                continue
+            checked_cnt += 1
+            doc_url = f"https://www.sec.gov/Archives/edgar/data/{cik_int}/{acc.replace('-', '')}/{best_doc}"
+            try:
+                r_doc = requests.get(doc_url, headers=SEC_HEADERS, timeout=25)
+                if r_doc.status_code != 200 or len(r_doc.text) < 2000:
+                    continue
+                txt_6k = html_to_structured_text(r_doc.text)
+                q_det = _detect_6k_quarter_earnings(txt_6k, dt, fy1)
+                if q_det in (1, 2, 3) and q_det not in found_6k_by_q:
+                    print(f"  -> [6-K Q{q_det} FOUND] SEC 6-K ({dt}, {best_doc})")
+                    found_6k_by_q[q_det] = ((f"6-K Q{q_det}", dt, acc, best_doc), txt_6k)
+            except Exception:
+                continue
+            time.sleep(0.15)
+        for idx_q, qn in enumerate(sorted(found_6k_by_q.keys(), reverse=True)):
+            item_6k, txt_6k = found_6k_by_q[qn]
+            chosen.append((item_6k, idx_q == 0, "interim", fy1, qn, txt_6k))
 
     covered: set[int] = set()
     ann_cnt = 0
     for idx_y, fy in enumerate(yrs_desc):
         if fy not in covered:
-            chosen.append((annual_by_yr[fy], idx_y == 0, "annual", fy))
+            chosen.append((annual_by_yr[fy], idx_y == 0, "annual", fy, 4, None))
             covered.update({fy, fy - 1, fy - 2})
             ann_cnt += 1
         if ann_cnt >= 3:
             break
 
     if not chosen:
-        raise RuntimeError(f"No SEC 10-K/10-Q/20-F found for CIK {cik10}")
+        raise RuntimeError(f"No SEC 10-K/10-Q/20-F/6-K found for CIK {cik10}")
 
-    num_table_kw = ["segment information", "reportable segments", "operating segments", "disaggregation of revenue", "revenue by"]
-    us_priority = (("operating income", 28), ("segment", 16), ("total revenue", 14), ("three months", 10), ("nine months", 10))
+    num_table_kw = [
+        "segment information", "reportable segments", "operating segments",
+        "disaggregation of revenue", "revenue by", "adjusted ebitda",
+        "consolidated statements of operations", "three months ended",
+    ]
+    us_priority = (
+        ("operating income", 28), ("operating loss", 24), ("adjusted ebitda", 22),
+        ("segment", 16), ("total revenue", 14), ("three months", 10), ("nine months", 10),
+    )
     drv_kw = [
         "results of operations", "gross margin", "purchase commitments",
         "customer concentration", "capital expenditures", "supply chain", "backlog",
     ]
     filings_out, drv_parts, labels = [], [], []
-    for idx_f, ((form, dt, acc, doc), include_drv, kind, fy) in enumerate(chosen[:6]):
-        doc_url = f"https://www.sec.gov/Archives/edgar/data/{cik_int}/{acc.replace('-', '')}/{doc}"
-        print(f"  -> Downloading SEC {form} ({dt})...")
-        txt = html_to_structured_text(requests.get(doc_url, headers=SEC_HEADERS, timeout=45).text)
+    for (form, dt, acc, doc), include_drv, kind, fy, q_num, pre_txt in chosen[:6]:
+        if pre_txt is not None:
+            txt = pre_txt
+        else:
+            doc_url = f"https://www.sec.gov/Archives/edgar/data/{cik_int}/{acc.replace('-', '')}/{doc}"
+            print(f"  -> Downloading SEC {form} ({dt})...")
+            txt = html_to_structured_text(requests.get(doc_url, headers=SEC_HEADERS, timeout=45).text)
         num_slice = slice_relevant_windows(
             txt,
             table_keywords=num_table_kw,
@@ -574,13 +700,11 @@ def collect_us_filings(cik: str, start_year: int = 2020) -> tuple[list[dict], st
             max_total=46000,
             priority_terms=us_priority,
         )
-        # 10-Q 분기 추정 (최신순 역산)
-        q_est = max(1, min(3, len(recent_qs) - idx_f)) if kind == "interim" else 4
         filings_out.append({
             "kind": kind,
             "fy": fy,
-            "fm": q_est * 3,
-            "q": q_est,
+            "fm": q_num * 3,
+            "q": q_num,
             "report_nm": f"{form}({dt})",
             "rcept_dt": dt,
             "text": f"=== SEC Filing: {form} ({dt}) ===\n{num_slice}",
@@ -797,6 +921,123 @@ def fetch_company_financials_history(
     ann_dedup = list({r["period"]: r for r in annual}.values())
     qtr_dedup = list({r["period"]: r for r in quarterly}.values())
     return {"annual": ann_dedup, "quarterly": qtr_dedup}
+
+
+def fetch_yf_quarterly_fallback(
+    ticker: str, currency: str, fin_hist: dict, start_year: int = 2020
+) -> list[str]:
+    """
+    20-F 외국법인(NBIS, TSM, ASML 등)처럼 DB_Financials_5Y에 최신 분기 실적이 비어 있는 경우
+    yfinance quarterly_income_stmt에서 확정 분기(매출·영업이익·순이익·EPS)를 보강한다.
+    """
+    if yf is None or not ticker:
+        return []
+    added: list[str] = []
+    try:
+        tk = yf.Ticker(ticker)
+        qdf = getattr(tk, "quarterly_income_stmt", None)
+        if qdf is None or getattr(qdf, "empty", True):
+            qdf = getattr(tk, "quarterly_financials", None)
+        if qdf is None or getattr(qdf, "empty", True):
+            return []
+
+        info = {}
+        try:
+            info = tk.info or {}
+        except Exception:
+            info = {}
+
+        fin_ccy = str(info.get("financialCurrency") or currency).upper()
+        fx_mult = 1.0
+        if fin_ccy != currency.upper():
+            fx_pair = f"{fin_ccy}{currency.upper()}=X"
+            try:
+                fx_hist = yf.Ticker(fx_pair).history(period="5d")
+                if fx_hist is not None and not fx_hist.empty:
+                    fx_val = safe_float(fx_hist["Close"].iloc[-1])
+                    if fx_val and fx_val > 0:
+                        fx_mult = fx_val
+                if abs(fx_mult - 1.0) < 1e-9:
+                    inv_pair = f"{currency.upper()}{fin_ccy}=X"
+                    inv_hist = yf.Ticker(inv_pair).history(period="5d")
+                    if inv_hist is not None and not inv_hist.empty:
+                        inv_val = safe_float(inv_hist["Close"].iloc[-1])
+                        if inv_val and inv_val > 0:
+                            fx_mult = 1.0 / inv_val
+            except Exception:
+                pass
+            if abs(fx_mult - 1.0) < 1e-9:
+                print(f"  -> [YF QTR SKIP] Currency mismatch ({fin_ccy} vs {currency}) and FX unavailable")
+                return []
+
+        shares_out = safe_float(info.get("sharesOutstanding"))
+        mult_base = 10.0 if currency.upper() == "KRW" else 1000.0  # _B -> 억원 / $M
+        existing_periods = {r["period"] for r in fin_hist.get("quarterly", [])}
+
+        idx_lookup = {str(idx).strip().lower(): idx for idx in qdf.index}
+
+        def pick_val(col, names: tuple[str, ...]) -> float | None:
+            for nm in names:
+                key = idx_lookup.get(nm.lower())
+                if key is not None:
+                    v = safe_float(qdf.loc[key, col])
+                    if v is not None:
+                        return v
+            return None
+
+        for col in qdf.columns:
+            try:
+                yr_i = int(col.year)
+                mo_i = int(col.month)
+            except Exception:
+                m_dt = re.search(r"(20\d{2})[-/](\d{1,2})", str(col))
+                if not m_dt:
+                    continue
+                yr_i, mo_i = int(m_dt.group(1)), int(m_dt.group(2))
+            if yr_i < start_year - 1:
+                continue
+            qn = max(1, min(4, (mo_i - 1) // 3 + 1))
+            pk = f"{str(yr_i)[2:]}.{qn}Q"
+            if pk in existing_periods:
+                continue
+
+            rev_raw = pick_val(col, ("Total Revenue", "Operating Revenue", "Revenue"))
+            if rev_raw is None:
+                continue
+            op_raw = pick_val(col, ("Operating Income", "EBIT", "Operating Profit", "Total Operating Income As Reported"))
+            ni_raw = pick_val(col, ("Net Income", "Net Income Common Stockholders", "Net Income Continuous Operations"))
+            eps_raw = pick_val(col, ("Diluted EPS", "Basic EPS"))
+
+            rev_b = (rev_raw * fx_mult) / 1e9
+            op_b = ((op_raw * fx_mult) / 1e9) if op_raw is not None else None
+            ni_b = ((ni_raw * fx_mult) / 1e9) if ni_raw is not None else None
+            eps_v = (eps_raw * fx_mult) if eps_raw is not None else (
+                ((ni_raw * fx_mult) / shares_out) if (ni_raw is not None and shares_out and shares_out > 1e4) else None
+            )
+
+            fin_hist.setdefault("quarterly", []).append({
+                "period": pk,
+                "year": yr_i,
+                "q": qn,
+                "rev_b": round(rev_b, 6),
+                "op_b": round(op_b, 6) if op_b is not None else None,
+                "ni_b": round(ni_b, 6) if ni_b is not None else None,
+                "eq_b": None,
+                "revenue": round(rev_b * mult_base, 2),
+                "op": round(op_b * mult_base, 2) if op_b is not None else None,
+                "ni": round(ni_b * mult_base, 2) if ni_b is not None else None,
+                "eps": round(eps_v, 4) if eps_v is not None else None,
+                "bps": None,
+            })
+            existing_periods.add(pk)
+            added.append(pk)
+
+        if added:
+            fin_hist["quarterly"].sort(key=lambda x: (x["year"], x["q"]))
+            print(f"  -> [YF QTR FALLBACK] Added {len(added)} quarter(s) for {ticker} ({fin_ccy}->{currency}): {sorted(added)}")
+    except Exception as e:
+        print(f"  -> [WARN] yfinance quarterly fallback skipped for {ticker}: {e}")
+    return added
 
 
 # ---------------------------------------------------------------------------
@@ -2001,12 +2242,14 @@ def build_forecast_payload(
             if c_rev is None and cons_rev_g is not None and base_tot_rev > 0:
                 c_rev = round(base_tot_rev * (1.0 + cons_rev_g), 2)
             if c_op is None and c_eps is not None and shares > 0:
-                c_op = round((c_eps * shares / max(0.5, 1.0 - tax_rate / 100.0)) / unit_mult, 2)
+                tax_div = max(0.5, 1.0 - tax_rate / 100.0) if c_eps >= 0 else 1.0
+                c_op = round((c_eps * shares / tax_div) / unit_mult, 2)
         elif idx_y == 1:
             if c_eps is None and cons_eps_fy2 is not None:
                 c_eps = cons_eps_fy2
             if c_op is None and c_eps is not None and shares > 0:
-                c_op = round((c_eps * shares / max(0.5, 1.0 - tax_rate / 100.0)) / unit_mult, 2)
+                tax_div = max(0.5, 1.0 - tax_rate / 100.0) if c_eps >= 0 else 1.0
+                c_op = round((c_eps * shares / tax_div) / unit_mult, 2)
             if c_rev is None and c_op is not None and cons_annual.get(str(fy1), {}).get("rev") and cons_annual[str(fy1)].get("op"):
                 prev_opm = cons_annual[str(fy1)]["op"] / max(0.01, cons_annual[str(fy1)]["rev"])
                 if prev_opm > 0.03:
@@ -2030,17 +2273,29 @@ def build_forecast_payload(
                 "eps": round(qv["eps"], 2) if qv.get("eps") is not None else None,
             }
 
-    val_method = get_text(company_props, "Val_Method") or "Fwd PER"
-    if val_method not in ("Fwd PER", "Fwd PBR"):
+    raw_val_method = get_text(company_props, "Val_Method") or "Fwd PER"
+    if raw_val_method in ("Fwd PER", "Fwd PBR", "Fwd PSR"):
+        val_method = raw_val_method
+    elif raw_val_method == "Manual TP" and (cons_eps_fy1 is None or cons_eps_fy1 <= 0.5):
+        val_method = "Fwd PSR"
+    else:
         val_method = "Fwd PER"
+
     def_mult = get_num(company_props, "Target_Multiple")
     if not def_mult or def_mult <= 0:
-        if cons_tp and cons_eps_fy1 and cons_eps_fy1 > 0:
-            def_mult = round(cons_tp / cons_eps_fy1, 1)
-        elif fwd_per and fwd_per > 0:
-            def_mult = round(fwd_per, 1)
+        if val_method == "Fwd PSR":
+            base_sps = (base_tot_rev * unit_mult / shares) if (base_tot_rev > 0 and shares > 0) else 0.0
+            cand_psr = round(price / base_sps, 1) if (price > 0 and base_sps > 0) else None
+            def_mult = cand_psr if (cand_psr and 0.5 <= cand_psr <= 30.0) else 8.0
         else:
-            def_mult = 12.0 if currency == "KRW" else 20.0
+            cand_m = None
+            if cons_tp and cons_eps_fy1 and cons_eps_fy1 > 0:
+                ratio_m = round(cons_tp / cons_eps_fy1, 1)
+                if 2.0 <= ratio_m <= 80.0:
+                    cand_m = ratio_m
+            if cand_m is None and fwd_per and 2.0 <= fwd_per <= 80.0:
+                cand_m = round(fwd_per, 1)
+            def_mult = cand_m if cand_m is not None else (12.0 if currency == "KRW" else 20.0)
 
     last_actual_q = locked_q_data[locked_q_keys[-1]] if locked_q_keys else prior_q_baseline[prev_q_keys[-1]]
     init_forecast_q = {}
@@ -2267,6 +2522,7 @@ FORECAST_HTML_TEMPLATE = r"""<!doctype html>
         <select id="in-val-method" onchange="onGlobalChange()">
           <option value="Fwd PER">Fwd PER</option>
           <option value="Fwd PBR">Fwd PBR</option>
+          <option value="Fwd PSR">Fwd PSR</option>
         </select>
       </div>
       <div class="ctrl-item"><span>기준연도</span>
@@ -2486,6 +2742,9 @@ function computeModel() {
   if (state.valMethod === 'Fwd PBR') {
     const bpsBase = P.bps || (P.price > 0 ? P.price / 1.5 : 0);
     tp = bpsBase * mult;
+  } else if (state.valMethod === 'Fwd PSR') {
+    const sps = P.shares > 0 ? (tAnn.totRev * P.unitMult) / P.shares : 0;
+    tp = sps * mult;
   } else {
     tp = tAnn.eps * mult;
   }
@@ -3436,6 +3695,8 @@ def main() -> None:
                 naver_cons = None
 
             fin_hist = fetch_company_financials_history(fin_db_id, pid, currency, start_year=args.start_year)
+            if market == "US":
+                fetch_yf_quarterly_fallback(ticker, currency, fin_hist, start_year=args.start_year)
             raw_json = extract_segments_map_reduce(
                 name, market, currency, filings, fin_hist, gemini_models, start_year=args.start_year
             )
