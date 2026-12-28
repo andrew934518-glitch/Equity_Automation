@@ -136,17 +136,21 @@ def safe_float(val) -> float | None:
 
 
 def resolve_gemini_models() -> list[str]:
+    """재무 표 정밀 추출을 위해 표준 Flash / Pro 모델을 우선 배치하고 flash-lite는 최후 폴백으로 사용."""
     exclude = (
         "image", "tts", "audio", "live", "embedding",
         "aqa", "robotics", "computer-use", "veo", "imagen",
     )
     preferred = [
-        "gemini-3.5-flash-lite",
+        "gemini-2.5-flash",
         "gemini-3.5-flash",
         "gemini-3-flash",
+        "gemini-2.5-pro",
+        "gemini-3.5-pro",
         "gemini-3-flash-preview",
         "gemini-flash-latest",
-        "gemini-3.5-pro",
+        "gemini-2.5-flash-lite",
+        "gemini-3.5-flash-lite",
     ]
     cands: list[str] = []
     url = f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}"
@@ -168,7 +172,9 @@ def resolve_gemini_models() -> list[str]:
         low = name.lower()
         nums = [int(x) for x in re.findall(r"\d+", low)[:2]]
         ver = tuple(nums + [0] * (2 - len(nums)))
-        return (ver, 1 if "flash" in low else 0, 0 if ("preview" in low or "exp" in low) else 1, name)
+        is_lite = 1 if "lite" in low else 0
+        is_preview = 1 if ("preview" in low or "exp" in low) else 0
+        return (1 - is_lite, ver, 1 if "flash" in low else 0, 1 - is_preview, name)
 
     ordered: list[str] = []
     for p in preferred:
@@ -180,26 +186,28 @@ def resolve_gemini_models() -> list[str]:
 
     probe_body = {"contents": [{"parts": [{"text": "OK"}]}], "generationConfig": {"maxOutputTokens": 16}}
     healthy: list[str] = []
-    for m in ordered[:8]:
+    for m in ordered[:10]:
         probe_url = f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent?key={GEMINI_API_KEY}"
         try:
             r = requests.post(probe_url, json=probe_body, timeout=12)
             if r.status_code == 200:
                 healthy.append(m)
-                break
-            print(f"[SKIP MODEL] {m} -> HTTP {r.status_code}")
+                if len(healthy) >= 2:
+                    break
+            else:
+                print(f"[SKIP MODEL] {m} -> HTTP {r.status_code}")
         except requests.exceptions.RequestException as e:
             print(f"[SKIP MODEL] {m} -> {type(e).__name__}: {e}")
 
-    return (healthy + [m for m in ordered[:6] if m not in healthy]) or [
-        "gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-flash-latest"
+    return (healthy + [m for m in ordered[:8] if m not in healthy]) or [
+        "gemini-2.5-flash", "gemini-3-flash", "gemini-flash-latest"
     ]
 
 
 def call_gemini_json(prompt: str, model_candidates: list[str], label: str = "step") -> dict:
     body = {
         "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
+        "generationConfig": {"temperature": 0.0, "responseMimeType": "application/json"},
     }
     last_err = ""
     for m in model_candidates:
@@ -210,7 +218,7 @@ def call_gemini_json(prompt: str, model_candidates: list[str], label: str = "ste
             except requests.exceptions.RequestException as e:
                 last_err = f"{m} network/timeout error: {e}"
                 print(f"  -> [RETRY {label}] {last_err}")
-                time.sleep(6 * (attempt + 1))
+                time.sleep(5 * (attempt + 1))
                 continue
 
             if resp.status_code == 200:
@@ -231,7 +239,7 @@ def call_gemini_json(prompt: str, model_candidates: list[str], label: str = "ste
 
 
 # ---------------------------------------------------------------------------
-# 1. 공시 원문 추출 (KR OpenDART / US SEC EDGAR) + 네이버 연간/분기 컨센서스
+# 1. 공시 원문 추출 (공시 1건 단위 정밀 표 발췌) + 네이버 연간/분기 컨센서스
 # ---------------------------------------------------------------------------
 def html_to_structured_text(raw_html: str) -> str:
     txt = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", raw_html)
@@ -255,41 +263,70 @@ def slice_relevant_windows(
     full_text: str,
     table_keywords: list[str],
     prose_keywords: list[str] = (),
-    table_window: int = 24000,
+    table_window: int = 22000,
     prose_window: int = 8000,
     max_total: int = 42000,
+    priority_terms: tuple[str, ...] = (),
 ) -> str:
+    """
+    공시 원문에서 '부문별 손익(매출+영업이익)' 표가 실제로 들어있는 구간을 우선 스코어링해 발췌.
+    목차나 매출만 있는 단순 표에 예산이 먼저 소진되어 핵심 주석 표가 잘리는 문제를 방지한다.
+    """
+    lower_txt = full_text.lower()
+    candidates: list[tuple[int, int, int, str]] = []  # (score, start, end, kw)
+
+    for kw_rank, kw in enumerate(table_keywords):
+        kw_l = kw.lower()
+        pos = 0
+        hits = 0
+        while hits < 8:
+            idx = lower_txt.find(kw_l, pos)
+            if idx == -1:
+                break
+            pos = idx + len(kw_l)
+            s = max(0, idx - 500)
+            e = min(len(full_text), idx + table_window)
+            snip = full_text[s:e]
+            if not has_numeric_table(snip):
+                continue
+            snip_l = snip.lower()
+            score = max(0, 20 - kw_rank * 2)
+            # 핵심 손익/부문 동시 출현 가산점 (재무제표 주석 '부문별 보고' 표 최우선)
+            for term, pts in priority_terms:
+                if term.lower() in snip_l:
+                    score += pts
+            # 표 밀도 가산점
+            num_cnt = len(re.findall(r"\d{1,3}(?:,\d{3})+", snip))
+            score += min(20, num_cnt // 8)
+            candidates.append((score, s, e, kw))
+            hits += 1
+
+    candidates.sort(key=lambda x: x[0], reverse=True)
     chunks: list[str] = []
     seen_ranges: list[tuple[int, int]] = []
-    lower_txt = full_text.lower()
 
-    def collect(kw_list, window, require_table: bool, max_hits: int):
-        for kw in kw_list:
-            start_search = 0
-            hits = 0
-            while hits < max_hits:
-                idx = lower_txt.find(kw.lower(), start_search)
-                if idx == -1:
-                    break
-                start_search = idx + len(kw)
-                s = max(0, idx - 600)
-                e = min(len(full_text), idx + window)
-                if any(not (e <= rs or s >= re_) for rs, re_ in seen_ranges):
-                    continue
-                snippet = full_text[s:e]
-                if require_table and not has_numeric_table(snippet):
-                    continue
-                seen_ranges.append((s, e))
-                chunks.append(f"\n--- [발췌: {kw}] ---\n{snippet}")
-                hits += 1
-                if sum(len(c) for c in chunks) >= max_total:
-                    return
+    for score, s, e, kw in candidates:
+        if any(not (e <= rs or s >= re_) for rs, re_ in seen_ranges):
+            continue
+        seen_ranges.append((s, e))
+        chunks.append(f"\n--- [발췌: {kw} (score={score})] ---\n{full_text[s:e]}")
+        if sum(len(c) for c in chunks) >= max_total:
+            break
 
-    collect(table_keywords, table_window, require_table=True, max_hits=2)
     if prose_keywords and sum(len(c) for c in chunks) < max_total:
-        collect(prose_keywords, prose_window, require_table=False, max_hits=1)
-    if not chunks:
-        collect(table_keywords, table_window, require_table=False, max_hits=2)
+        for kw in prose_keywords:
+            idx = lower_txt.find(kw.lower())
+            if idx == -1:
+                continue
+            s = max(0, idx - 300)
+            e = min(len(full_text), idx + prose_window)
+            if any(not (e <= rs or s >= re_) for rs, re_ in seen_ranges):
+                continue
+            seen_ranges.append((s, e))
+            chunks.append(f"\n--- [서술 발췌: {kw}] ---\n{full_text[s:e]}")
+            if sum(len(c) for c in chunks) >= max_total:
+                break
+
     return ("\n".join(chunks) if chunks else full_text)[:max_total]
 
 
@@ -318,10 +355,14 @@ def parse_dart_fiscal_ym(report_nm: str, rcept_dt: str) -> tuple[int, int]:
     return yr, 12
 
 
-def collect_kr_filing_context(corp_code: str, start_year: int = 2020) -> tuple[str, str, str]:
+def collect_kr_filings(corp_code: str, start_year: int = 2020) -> tuple[list[dict], str, str]:
+    """
+    공시 1건씩 개별 추출(Map)할 수 있도록 리스트 형태로 반환.
+    반환: (filings_list, drv_text, source_label)
+    """
     bgn_de = f"{start_year}0101"
     url = "https://opendart.fss.or.kr/api/list.json"
-    selected: list[tuple[dict, bool, bool]] = []  # (item, include_prose, is_recent_interim)
+    selected: list[tuple[dict, bool, str, int, int]] = []  # (item, include_drv, kind, fy, fm)
 
     for pblntf_ty in ("A", "C"):
         resp = requests.get(
@@ -355,57 +396,85 @@ def collect_kr_filing_context(corp_code: str, start_year: int = 2020) -> tuple[s
             yrs_desc = sorted(annual_by_yr.keys(), reverse=True)
             latest_fy = yrs_desc[0] if yrs_desc else 0
 
-            # 최신 연간 이후의 FY1 분기·반기보고서 모두 수집 (예: 26.09, 26.06, 26.03)
+            # 1) 최신 연간 이후 FY1 분기·반기보고서 (최신순: 예 26.09 -> 26.06 -> 26.03)
             fy1_interims = sorted(
                 [(ym, it) for ym, it in interim_by_ym.items() if ym[0] > latest_fy],
                 key=lambda kv: kv[0],
                 reverse=True,
             )
-            for idx_i, (_, it) in enumerate(fy1_interims[:3]):
-                selected.append((it, idx_i == 0, True))
+            for idx_i, ((fy, fm), it) in enumerate(fy1_interims[:3]):
+                selected.append((it, idx_i == 0, "interim", fy, fm))
 
-            # start_year ~ 최신 연도 2년 간격 사업보고서 선택
+            # 2) 사업보고서 (당기+전기 2개년씩 커버, 최신순: 예 2025 -> 2023 -> 2021)
             covered: set[int] = set()
+            ann_cnt = 0
             for idx_y, fy in enumerate(yrs_desc):
                 if fy not in covered:
-                    selected.append((annual_by_yr[fy], idx_y == 0, False))
-                    covered.add(fy)
-                    covered.add(fy - 1)
-                if sum(1 for _, _, is_int in selected if not is_int) >= 4:
+                    selected.append((annual_by_yr[fy], idx_y == 0, "annual", fy, 12))
+                    covered.update({fy, fy - 1})
+                    ann_cnt += 1
+                if ann_cnt >= 4:
                     break
         elif not selected:
             ipo = next((x for x in items if "증권신고서" in x.get("report_nm", "")), None)
             if ipo:
-                selected.append((ipo, True, False))
+                fy, fm = parse_dart_fiscal_ym(ipo.get("report_nm", ""), ipo.get("rcept_dt", ""))
+                selected.append((ipo, True, "ipo", fy, fm))
 
     if not selected:
         raise RuntimeError(f"No DART periodic/IPO filings found for {corp_code}")
 
-    num_table_kw = ["부문별 정보", "영업부문", "부문별 매출", "주요 제품 및 서비스", "매출 및 수주상황", "연결손익계산서"]
+    # 주석의 '부문별 보고(매출 + 영업이익)' 표를 최우선 스코어링
+    num_table_kw = [
+        "부문별 보고", "부문별 정보", "부문손익", "영업부문", "보고부문",
+        "부문별 매출", "주요 제품 및 서비스", "매출 및 수주상황", "연결손익계산서",
+    ]
+    kr_priority = (
+        ("영업이익", 28),
+        ("부문간", 18),
+        ("내부거래", 14),
+        ("연결", 10),
+        ("총매출", 12),
+        ("외부고객", 14),
+        ("누적", 8),
+        ("단위", 8),
+    )
     drv_table_kw = [
         "생산능력 및 생산실적", "생산설비의 현황", "설비의 신설", "주요 원재료",
         "수주상황", "주요 제품 등의 가격변동추이", "이사의 경영진단",
     ]
     drv_prose_kw = ["사업의 개요", "이사의 경영진단", "시장위험과 위험관리", "연구개발활동"]
 
-    num_parts, drv_parts, labels = [], [], []
-    for item, include_prose, is_recent_interim in selected[:6]:
+    filings_out: list[dict] = []
+    drv_parts: list[str] = []
+    labels: list[str] = []
+
+    for item, include_drv, kind, fy, fm in selected[:6]:
         rno, rnm, rdt = item["rcept_no"], item["report_nm"], item["rcept_dt"]
         labels.append(f"{rnm}({rdt})")
         print(f"  -> Downloading DART {rnm} ({rno})...")
         txt = fetch_dart_document_text(rno)
-        max_num = 38000 if include_prose else (16000 if is_recent_interim else 30000)
+        q_num = max(1, min(4, (fm - 1) // 3 + 1))
         num_slice = slice_relevant_windows(
             txt,
             table_keywords=num_table_kw,
-            prose_keywords=["사업의 개요"] if include_prose else (),
-            table_window=24000 if not is_recent_interim or include_prose else 14000,
+            prose_keywords=["사업의 개요"] if include_drv else (),
+            table_window=22000,
             prose_window=7000,
-            max_total=max_num,
+            max_total=46000,
+            priority_terms=kr_priority,
         )
-        num_parts.append(f"=== DART 공시: {rnm} ({rdt}) ===\n{num_slice}")
+        filings_out.append({
+            "kind": kind,
+            "fy": fy,
+            "fm": fm,
+            "q": q_num,
+            "report_nm": rnm,
+            "rcept_dt": rdt,
+            "text": f"=== DART 공시: {rnm} ({rdt}) ===\n{num_slice}",
+        })
 
-        if include_prose:
+        if include_drv:
             drv_slice = slice_relevant_windows(
                 txt,
                 table_keywords=drv_table_kw,
@@ -417,10 +486,10 @@ def collect_kr_filing_context(corp_code: str, start_year: int = 2020) -> tuple[s
             drv_parts.append(f"=== DART 동인 발췌: {rnm} ({rdt}) ===\n{drv_slice}")
         time.sleep(0.2)
 
-    return "\n\n".join(num_parts)[:185000], "\n\n".join(drv_parts)[:85000], ", ".join(labels)
+    return filings_out, "\n\n".join(drv_parts)[:85000], ", ".join(labels)
 
 
-def collect_us_filing_context(cik: str, start_year: int = 2020) -> tuple[str, str, str]:
+def collect_us_filings(cik: str, start_year: int = 2020) -> tuple[list[dict], str, str]:
     cik10 = cik.zfill(10)
     cik_int = str(int(cik10))
     url = f"https://data.sec.gov/submissions/CIK{cik10}.json"
@@ -443,43 +512,58 @@ def collect_us_filing_context(cik: str, start_year: int = 2020) -> tuple[str, st
 
     yrs_desc = sorted(annual_by_yr.keys(), reverse=True)
     latest_ann_dt = annual_by_yr[yrs_desc[0]][1] if yrs_desc else ""
-    chosen: list[tuple[tuple[str, str, str, str], bool, bool]] = []
+    chosen: list[tuple[tuple[str, str, str, str], bool, str, int]] = []
 
     recent_qs = [q for q in quarterlies if not latest_ann_dt or q[1] > latest_ann_dt][:3]
     for idx_q, q in enumerate(recent_qs):
-        chosen.append((q, idx_q == 0, True))
+        fy_q = (yrs_desc[0] + 1) if yrs_desc else int(q[1][:4])
+        chosen.append((q, idx_q == 0, "interim", fy_q))
 
     covered: set[int] = set()
+    ann_cnt = 0
     for idx_y, fy in enumerate(yrs_desc):
         if fy not in covered:
-            chosen.append((annual_by_yr[fy], idx_y == 0, False))
+            chosen.append((annual_by_yr[fy], idx_y == 0, "annual", fy))
             covered.update({fy, fy - 1, fy - 2})
-        if sum(1 for _, _, is_q in chosen if not is_q) >= 3:
+            ann_cnt += 1
+        if ann_cnt >= 3:
             break
 
     if not chosen:
         raise RuntimeError(f"No SEC 10-K/10-Q/20-F found for CIK {cik10}")
 
-    num_table_kw = ["segment information", "reportable segments", "disaggregation of revenue", "revenue by", "operating segments"]
+    num_table_kw = ["segment information", "reportable segments", "operating segments", "disaggregation of revenue", "revenue by"]
+    us_priority = (("operating income", 28), ("segment", 16), ("total revenue", 14), ("three months", 10), ("nine months", 10))
     drv_kw = [
         "results of operations", "gross margin", "purchase commitments",
         "customer concentration", "capital expenditures", "supply chain", "backlog",
     ]
-    num_parts, drv_parts, labels = [], [], []
-    for (form, dt, acc, doc), include_prose, is_q in chosen[:6]:
+    filings_out, drv_parts, labels = [], [], []
+    for idx_f, ((form, dt, acc, doc), include_drv, kind, fy) in enumerate(chosen[:6]):
         doc_url = f"https://www.sec.gov/Archives/edgar/data/{cik_int}/{acc.replace('-', '')}/{doc}"
         print(f"  -> Downloading SEC {form} ({dt})...")
         txt = html_to_structured_text(requests.get(doc_url, headers=SEC_HEADERS, timeout=45).text)
         num_slice = slice_relevant_windows(
             txt,
             table_keywords=num_table_kw,
-            prose_keywords=["item 1. business"] if include_prose else (),
-            table_window=22000 if not is_q or include_prose else 14000,
+            prose_keywords=["item 1. business"] if include_drv else (),
+            table_window=22000,
             prose_window=7000,
-            max_total=38000 if include_prose else (16000 if is_q else 30000),
+            max_total=46000,
+            priority_terms=us_priority,
         )
-        num_parts.append(f"=== SEC Filing: {form} ({dt}) ===\n{num_slice}")
-        if include_prose:
+        # 10-Q 분기 추정 (최신순 역산)
+        q_est = max(1, min(3, len(recent_qs) - idx_f)) if kind == "interim" else 4
+        filings_out.append({
+            "kind": kind,
+            "fy": fy,
+            "fm": q_est * 3,
+            "q": q_est,
+            "report_nm": f"{form}({dt})",
+            "rcept_dt": dt,
+            "text": f"=== SEC Filing: {form} ({dt}) ===\n{num_slice}",
+        })
+        if include_drv:
             drv_slice = slice_relevant_windows(
                 txt,
                 table_keywords=drv_kw,
@@ -492,7 +576,7 @@ def collect_us_filing_context(cik: str, start_year: int = 2020) -> tuple[str, st
         labels.append(f"{form}({dt})")
         time.sleep(0.2)
 
-    return "\n\n".join(num_parts)[:185000], "\n\n".join(drv_parts)[:85000], ", ".join(labels)
+    return filings_out, "\n\n".join(drv_parts)[:85000], ", ".join(labels)
 
 
 def fetch_naver_consensus(ticker: str) -> dict:
@@ -502,7 +586,6 @@ def fetch_naver_consensus(ticker: str) -> dict:
     if not code:
         return res
 
-    # 1) Naver Mobile API: integration (목표주가)
     try:
         r_int = requests.get(
             f"https://m.stock.naver.com/api/stock/{code}/integration",
@@ -517,7 +600,6 @@ def fetch_naver_consensus(ticker: str) -> dict:
     except Exception as e:
         print(f"  -> [WARN] Naver integration skipped for {code}: {e}")
 
-    # 2) Naver Mobile API: annual & quarter finance tables
     metric_map = {
         "매출액": "rev_eok",
         "영업이익": "op_eok",
@@ -575,7 +657,6 @@ def fetch_naver_consensus(ticker: str) -> dict:
         except Exception as e:
             print(f"  -> [WARN] Naver mobile {api_kind} skipped for {code}: {e}")
 
-    # 3) Naver PC cop_analysis 보강 (연간/분기 누락분 채우기)
     if BeautifulSoup is not None:
         try:
             url = f"https://finance.naver.com/item/main.naver?code={code}"
@@ -697,78 +778,428 @@ def fetch_company_financials_history(
 
 
 # ---------------------------------------------------------------------------
-# 2. Gemini 2단계 추출 (Step 1: 시계열+분기 / Step 2: 공시 P&L 동인) + 정합성 검증
+# 2. 공시별 분할 추출(Map) → 파이썬 교차검증 병합(Reduce) + Step 2 동인 추출
 # ---------------------------------------------------------------------------
-def extract_segments_with_gemini(
+def _norm_key(s: str) -> str:
+    return re.sub(r"[\s\(\)\[\]\-\_·,&/]", "", str(s or "")).lower()
+
+
+def _scale_filing_extraction(ext: dict, factor: float) -> None:
+    if abs(factor - 1.0) < 1e-9:
+        return
+    for pk, pd in (ext.get("periods_data") or {}).items():
+        if not isinstance(pd, dict):
+            continue
+        for k in ("total_rev", "total_op"):
+            if safe_float(pd.get(k)) is not None:
+                pd[k] = round(safe_float(pd[k]) * factor, 2)
+        for seg in pd.get("segments") or []:
+            for k in ("rev", "op"):
+                if safe_float(seg.get(k)) is not None:
+                    seg[k] = round(safe_float(seg[k]) * factor, 2)
+            for sub in seg.get("sub_segments") or []:
+                for k in ("rev", "op"):
+                    if safe_float(sub.get(k)) is not None:
+                        sub[k] = round(safe_float(sub[k]) * factor, 2)
+
+
+def _check_single_filing_unit_scale(ext: dict, anchor_map: dict[str, dict]) -> None:
+    """개별 공시 단위로 전사 매출 기준표와 비교해 10^k 단위 오차를 즉시 보정."""
+    ratios = []
+    for pk, pd in (ext.get("periods_data") or {}).items():
+        if not isinstance(pd, dict):
+            continue
+        anc = anchor_map.get(pk)
+        rev = safe_float(pd.get("total_rev"))
+        if anc and anc.get("revenue") and rev and rev > 0:
+            ratios.append(anc["revenue"] / rev)
+    if not ratios:
+        return
+    med = statistics.median(ratios)
+    if 0.65 <= med <= 1.55:
+        return
+    exp = round(math.log10(med))
+    if exp != 0 and abs(exp) <= 4:
+        factor = 10.0 ** exp
+        if 0.65 <= (med / factor) <= 1.55:
+            print(f"    -> [FILING SCALE FIX] 10^{exp} detected (med={med:.3f}); multiplying by {factor:g}")
+            _scale_filing_extraction(ext, factor)
+
+
+def extract_single_filing_with_gemini(
     company: str,
     market: str,
     currency: str,
-    filing_text: str,
-    fin_hist: dict,
+    filing: dict,
+    anchor_map: dict[str, dict],
+    canonical_segs: list[str] | None,
+    is_primary: bool,
     model_candidates: list[str],
-    start_year: int = 2020,
+    extra_warning: str = "",
 ) -> dict:
+    """공시 1건만 집중 분석해 열 밀림·연도 복붙·단독/누적 혼동을 원천 차단."""
     unit_target = "억원" if currency == "KRW" else "$M"
-    ann_anchor = [{"period": r["period"], "revenue": r["revenue"], "op": r["op"]} for r in fin_hist["annual"]]
-    qtr_anchor = [
-        {"period": r["period"], "revenue": r["revenue"], "op": r["op"]}
-        for r in fin_hist["quarterly"][-8:]
-    ]
+    fy, qn, kind = filing["fy"], filing["q"], filing["kind"]
 
-    prompt = f"""너는 기관 주식 리서치 애널리스트다. 아래 공시 원문을 통합하여 '{company}'의 사업구조, {start_year}년 이후 연간·누적 부문별 실적, 그리고 최신 회계연도의 **분기 단독(Standalone)** 부문별 실적을 정밀 추출하라.
+    if kind == "annual":
+        target_keys = [str(fy), str(fy - 1)]
+        if market == "US":
+            target_keys.append(str(fy - 2))
+        period_guide = (
+            f"이 사업보고서에서 당기({fy})와 전기({fy-1}) 기간의 **연간(12개월)** 부문별 매출·영업이익을 각각 별도 열에서 정확히 읽어라. "
+            f"절대 당기({fy}) 숫자를 전기({fy-1})에 그대로 복사하지 말라!"
+        )
+    elif kind == "interim":
+        q_solo = f"{str(fy)[2:]}.{qn}Q"
+        q_ytd = f"{fy}.{qn}Q누적"
+        if qn == 1:
+            target_keys = [q_solo]
+            period_guide = f"이 1분기 보고서에서 당기 1분기({q_solo}, 3개월) 부문별 매출·영업이익을 추출하라."
+        else:
+            target_keys = [q_ytd, q_solo]
+            period_guide = (
+                f"이 보고서에는 **누적({q_ytd}, {qn*3}개월)** 표와 **당분기({q_solo}, 3개월 단독)** 표가 함께 실려 있다. "
+                f"반드시 표 제목(3개월 vs 누적)을 확인해 `{q_ytd}`(누적)와 `{q_solo}`(당분기 단독)를 구분해 각각 추출하라. "
+                f"당분기 단독 표가 공시에 없으면 `{q_solo}`는 생략하고 `{q_ytd}`만 정확히 추출하라."
+            )
+    else:
+        target_keys = [str(fy), str(fy - 1)]
+        period_guide = "이 증권신고서에서 최근 연간 및 누적 기간의 부문별 매출·영업이익을 추출하라."
 
-[기준 정보]
-- 시장: {market} / 목표 통화 단위: {unit_target} (원문이 천원·백만원·조원·$K·$B이면 반드시 {unit_target}으로 환산)
-- 전사 연간 기준표 ({unit_target}): {json.dumps(ann_anchor, ensure_ascii=False)}
-- 전사 최근 분기 기준표 ({unit_target}): {json.dumps(qtr_anchor, ensure_ascii=False)}
+    rel_anchors = {k: anchor_map[k] for k in target_keys if k in anchor_map}
+    canon_rule = (
+        f"- **표준 대분류 사업부명 (반드시 이 이름에 맞춰 매핑):** {json.dumps(canonical_segs, ensure_ascii=False)}\n"
+        f"  (과거 공시에서 사업부명이 달랐다면 예: CE+IM → DX 부문처럼 합산/매핑하되, 존재하지 않으면 null)"
+        if canonical_segs
+        else "- 대분류 사업부는 최신 공시 재무제표 주석 '부문별 보고' 기준 2~5개로 정리하라."
+    )
+    meta_schema = (
+        '  "business_summary": "1. 동사의 사업구조는 ... 로 구성된다.",\n'
+        '  "segment_descriptions": {"사업부명": {"bullets": ["팩트 1", "팩트 2"], "sub_bullets": {"세부명": ["설명"]}}},\n'
+        if is_primary
+        else ""
+    )
 
-[추출 규칙]
-1. **periods (연간 + 최신 누적):** {start_year}년 이후 모든 연간 기간과 최신 분기/반기 누적 기간을 오름차순으로 구성하라(예: ["2020","2021","2022","2023","2024","2025","2026.3Q누적"]).
-2. **당기 + 전기 표 모두 추출:** 각 사업보고서의 당기·전기 표를 모두 대조하여 {start_year}년부터 빈칸 없이 채워라. 과거 사업부 개편(예: CE+IM → DX)은 최신 사업부 기준으로 연결하고 `notes`에 1줄 표기하라.
-3. **절대 추정하거나 직전 연도 숫자를 복사하지 말라.** 미공시 항목은 반드시 null.
-4. 대분류 사업부(segments)는 최신 공시 기준 2~5개.
-5. **하위 사업부(sub_segments) 중복 금지:**
-   - 다른 대분류 사업부와 동일한 독립 사업부(예: DS 하위에 SDC/디스플레이 패널)를 절대 하위 항목으로 넣지 말라.
-   - 대분류 아래 서로 다른 세부 매출 항목이 2~3개 명확히 공시된 경우만 넣고, 단일 항목 중복이면 `[]`로 비워라.
-6. **최신 회계연도 분기 단독 실적 (`quarterly_segments`):**
-   - 최신 사업보고서 이후 접수된 분기/반기보고서(예: 1Q, 2Q, 3Q)에서 각 분기 **당분기(3개월 단독)** 전사 및 대분류 사업부별 매출·영업이익을 추출하라(누적만 공시되어 있으면 `2Q단독 = 2Q누적 - 1Q`, `3Q단독 = 3Q누적 - 2Q누적`으로 산출). 키 형식은 `"26.1Q"`, `"26.2Q"`, `"26.3Q"`처럼 `YY.nQ`로 통일하라.
-   - 공시에 사업부 분기 수치가 전혀 없으면 `{{}}`로 비워라.
-7. 비중(%)이나 OPM(%)은 계산하지 말고 매출(revenue)과 영업이익(op) 숫자만 정확히 추출하라.
+    prompt = f"""너는 기관 주식 리서치 애널리스트다. 아래 **단일 공시 1건**({filing['report_nm']})에서 '{company}'의 부문별 매출과 영업이익을 회계 감사 수준으로 정밀 추출하라.
+
+[목표 기간 및 전사 교차검증 기준표 (단위: {unit_target})]
+- 추출 대상 기간 키: {json.dumps(target_keys, ensure_ascii=False)}
+- 전사 확정 실적 기준표 ({unit_target}): {json.dumps(rel_anchors, ensure_ascii=False)}
+- {period_guide}
+{canon_rule}
+
+[필수 정확도 규칙 — 위반 시 실격]
+1. **단위 엄수:** 공시 원문 표 상단의 `(단위: 백만원)`·`(단위: 천원)`·`(in millions)`을 반드시 확인하고, 모든 숫자를 **{unit_target}**으로 정확히 환산하라.
+2. **행·열 밀림 절대 금지 (부문 OP 검증):**
+   - 각 사업부의 `rev`(매출액)와 `op`(영업이익)는 반드시 해당 사업부 열과 정확히 일치하는 셀에서 읽어라.
+   - **검산 필수:** 모든 대분류 사업부 `op`의 합계는 (부문간 조정 포함 시) 전사 확정 영업이익(`total_op`)과 거의 일치해야 한다! 만약 특정 완제품 사업부(예: DX)의 OPM이 40~50%처럼 비정상적으로 높거나, 사업부 OP 합계가 전사 OP와 크게 어긋나면 **열을 잘못 읽은 것**이므로 표 헤더를 다시 확인하라.
+   - **외부고객 매출 vs 총매출(부문간 매출 포함):** 공시 주석 표에 총매출과 외부고객 매출이 둘 다 있으면 부문별 손익과 일관된 총매출(또는 부문매출 합계)을 사용하되, 전사 `total_rev`와 `total_op`는 반드시 연결 합계(부문간 제거 후) 값을 넣어라.
+3. **하위 사업부(`sub_segments`) 규칙:** 타 대분류(예: SDC)를 다른 대분류(예: DS) 하위에 절대 중복 종속시키지 말라. 공시에 서로 다른 세부 항목이 2~3개 명확히 구분된 경우만 넣고 아니면 `[]`.
+4. **추정·복사 금지:** 공시에 없는 기간이나 숫자는 절대 추정하거나 인접 연도 값을 복사하지 말고 `null`로 두라.
+{extra_warning}
 
 [반드시 출력할 JSON 스키마]
 {{
   "unit": "{unit_target}",
-  "business_summary": "1. 동사의 사업구조는 ... 로 구성된다.",
-  "periods": ["2020", "2021", "2022", "2023", "2024", "2025", "2026.3Q누적"],
-  "total": {{
-    "revenue": [100.0, 110.0, 120.0, 130.0, 140.0, 150.0, 130.0],
-    "op": [10.0, 12.0, 14.0, 8.0, 15.0, 22.0, 19.0]
-  }},
-  "segments": [
-    {{
-      "name": "대분류 사업부명",
-      "revenue": [50.0, 55.0, 60.0, 65.0, 75.0, 95.0, 80.0],
-      "op": [5.0, 6.0, 7.0, 3.0, 9.0, 14.0, 12.0],
-      "bullets": ["구체적 제품·고객사·수익구조 팩트 1", "구체적 팩트 2"],
-      "sub_segments": []
-    }}
-  ],
-  "quarterly_segments": {{
-    "26.1Q": {{
-      "total_rev": 40.0,
-      "total_op": 6.0,
-      "segments": {{
-        "대분류 사업부명": {{"rev": 25.0, "op": 4.0}}
-      }}
+{meta_schema}  "periods_data": {{
+    "{target_keys[0]}": {{
+      "total_rev": 100.0,
+      "total_op": 15.0,
+      "segments": [
+        {{
+          "name": "대분류 사업부명",
+          "rev": 60.0,
+          "op": 10.0,
+          "sub_segments": [
+            {{"name": "세부 항목명", "rev": 40.0, "op": null}}
+          ]
+        }}
+      ]
     }}
   }},
-  "notes": "내부거래 제거, 단위 환산, 사업부 개편 등 특이사항 1줄"
+  "notes": "단위 환산·부문 개편 특이사항 1줄"
 }}
 
 [공시 원문 발췌]
-{filing_text}
+{filing['text']}
 """
-    return call_gemini_json(prompt, model_candidates, label="segments")
+    ext = call_gemini_json(prompt, model_candidates, label=f"seg:{filing['report_nm'][:18]}")
+    _check_single_filing_unit_scale(ext, anchor_map)
+    return ext
+
+
+def _validate_period_op_sanity(pk: str, pd: dict, anchor_map: dict[str, dict]) -> list[str]:
+    """단일 기간 추출결과의 치명적 열 밀림·OP 합계 불일치 감지."""
+    issues = []
+    segs = pd.get("segments") or []
+    if not segs:
+        return ["segments 비어있음"]
+    anc = anchor_map.get(pk)
+    tot_op = (anc.get("op") if anc and anc.get("op") is not None else safe_float(pd.get("total_op")))
+    seg_ops = [safe_float(s.get("op")) for s in segs if safe_float(s.get("op")) is not None]
+    if tot_op is not None and abs(tot_op) > 10.0 and len(seg_ops) >= 2:
+        sum_op = sum(seg_ops)
+        if abs(sum_op - tot_op) / max(abs(tot_op), 1.0) > 0.35:
+            issues.append(f"{pk} 부문 OP 합({sum_op:,.1f}) vs 전사 OP({tot_op:,.1f}) 괴리 35% 초과")
+    for s in segs:
+        rv, ov = safe_float(s.get("rev")), safe_float(s.get("op"))
+        if rv and rv > 0 and ov is not None:
+            opm = (ov / rv) * 100.0
+            if opm > 95.0 or opm < -200.0:
+                issues.append(f"{pk} {s.get('name')} 비정상 OPM({opm:.1f}%)")
+    return issues
+
+
+def extract_segments_map_reduce(
+    company: str,
+    market: str,
+    currency: str,
+    filings: list[dict],
+    fin_hist: dict,
+    model_candidates: list[str],
+    start_year: int = 2020,
+) -> dict:
+    """
+    공시 1건씩 개별 추출(Map) 후 정합성 검수·병합(Reduce)하여
+    연도 복붙, DX OPM 52% 같은 열 밀림, 3Q누적 오추출을 구조적으로 차단한다.
+    """
+    unit_target = "억원" if currency == "KRW" else "$M"
+
+    # 전사 기준표(연간 + 분기 단독 + 분기 누적) 사전 구축
+    anchor_map: dict[str, dict] = {}
+    for r in fin_hist.get("annual", []):
+        anchor_map[str(r["year"])] = {"revenue": r["revenue"], "op": r["op"]}
+    q_by_yr: dict[int, dict[int, dict]] = {}
+    for r in fin_hist.get("quarterly", []):
+        anchor_map[r["period"]] = {"revenue": r["revenue"], "op": r["op"]}
+        q_by_yr.setdefault(r["year"], {})[r["q"]] = r
+    for yr, qmap in q_by_yr.items():
+        if 1 in qmap and 2 in qmap:
+            anchor_map[f"{yr}.2Q누적"] = {
+                "revenue": round(qmap[1]["revenue"] + qmap[2]["revenue"], 2),
+                "op": round((qmap[1]["op"] or 0) + (qmap[2]["op"] or 0), 2)
+                if (qmap[1]["op"] is not None and qmap[2]["op"] is not None) else None,
+            }
+        if 1 in qmap and 2 in qmap and 3 in qmap:
+            anchor_map[f"{yr}.3Q누적"] = {
+                "revenue": round(qmap[1]["revenue"] + qmap[2]["revenue"] + qmap[3]["revenue"], 2),
+                "op": round((qmap[1]["op"] or 0) + (qmap[2]["op"] or 0) + (qmap[3]["op"] or 0), 2)
+                if all(qmap[k]["op"] is not None for k in (1, 2, 3)) else None,
+            }
+
+    # 최신 연간 사업보고서를 기준(Primary)으로 먼저 추출해 표준 사업부 체계 확정, 없으면 첫 공시 사용
+    sorted_filings = sorted(
+        filings,
+        key=lambda f: (0 if f["kind"] == "annual" else (1 if f["kind"] == "interim" else 2), -f["fy"], -f["fm"]),
+    )
+    canonical_segs: list[str] | None = None
+    business_summary = ""
+    seg_desc_map: dict[str, dict] = {}
+    notes_list: list[str] = []
+
+    merged_annual: dict[str, dict] = {}
+    merged_ytd: dict[str, dict] = {}
+    merged_q_solo: dict[str, dict] = {}
+
+    for idx_f, f in enumerate(sorted_filings):
+        is_primary = idx_f == 0
+        ext = extract_single_filing_with_gemini(
+            company, market, currency, f, anchor_map, canonical_segs, is_primary, model_candidates
+        )
+
+        # 단일 공시 내부 OP 정합성 1차 체크 → 심각한 열 밀림 감지 시 경고 문구 추가해 1회 재추출
+        p_issues = []
+        for pk, pd in (ext.get("periods_data") or {}).items():
+            p_issues.extend(_validate_period_op_sanity(pk, pd, anchor_map))
+        if p_issues:
+            print(f"    -> [SANITY RETRY] {f['report_nm']}: {'; '.join(p_issues)}")
+            retry_models = [m for m in model_candidates if "pro" in m.lower()] + model_candidates
+            try:
+                ext_retry = extract_single_filing_with_gemini(
+                    company, market, currency, f, anchor_map, canonical_segs, is_primary, retry_models,
+                    extra_warning=(
+                        f"\n[⚠️ 이전 추출 오류 경고 — 반드시 수정]\n"
+                        f"이전 시도에서 다음 오류가 감지되었다: {'; '.join(p_issues)}.\n"
+                        f"재무제표 주석 '부문별 보고' 표의 열 헤더(사업부명)와 행(매출액·영업이익)을 한 칸씩 다시 대조해 정확히 읽어라."
+                    ),
+                )
+                retry_issues = []
+                for pk, pd in (ext_retry.get("periods_data") or {}).items():
+                    retry_issues.extend(_validate_period_op_sanity(pk, pd, anchor_map))
+                if len(retry_issues) <= len(p_issues):
+                    ext = ext_retry
+            except Exception as re_err:
+                print(f"    -> [WARN] Retry skipped: {re_err}")
+
+        if is_primary:
+            business_summary = str(ext.get("business_summary", "")).strip()
+            seg_desc_map = ext.get("segment_descriptions") or {}
+            # 표준 사업부명 확정
+            for pd in (ext.get("periods_data") or {}).values():
+                names = [str(s.get("name", "")).strip() for s in (pd.get("segments") or []) if str(s.get("name", "")).strip()]
+                if names:
+                    canonical_segs = names
+                    break
+        if ext.get("notes"):
+            notes_list.append(str(ext["notes"]).strip())
+
+        # 추출 결과를 연간 / 누적 / 분기단독 버킷에 병합 (최신 공시 우선)
+        for raw_pk, pd in (ext.get("periods_data") or {}).items():
+            if not isinstance(pd, dict):
+                continue
+            pk = str(raw_pk).strip()
+            if re.fullmatch(r"20\d{2}", pk):
+                if int(pk) >= start_year and pk not in merged_annual:
+                    merged_annual[pk] = pd
+            elif re.fullmatch(r"20\d{2}\.[1-3]Q누적", pk):
+                if pk not in merged_ytd:
+                    merged_ytd[pk] = pd
+            else:
+                m_q = re.search(r"(\d{2,4})[\.\-_]?Q?([1-4])Q?$", pk.upper())
+                if m_q:
+                    norm_qk = f"{m_q.group(1)[-2:]}.{m_q.group(2)}Q"
+                    if norm_qk not in merged_q_solo:
+                        merged_q_solo[norm_qk] = pd
+        time.sleep(0.3)
+
+    if not canonical_segs:
+        raise RuntimeError(f"Failed to extract canonical segments for {company}")
+
+    # 사업부명 매칭 헬퍼
+    def find_seg(pd: dict, target_name: str) -> dict | None:
+        tk = _norm_key(target_name)
+        for s in pd.get("segments") or []:
+            sk = _norm_key(s.get("name", ""))
+            if sk == tk or (tk and sk and (tk in sk or sk in tk)):
+                return s
+        return None
+
+    # FY1 누적에서 누락된 분기 단독 역산 (2Q단독 = 2Q누적 - 1Q, 3Q단독 = 3Q누적 - 2Q누적)
+    ann_years_sorted = sorted(merged_annual.keys(), key=int)
+    latest_ann_yr = int(ann_years_sorted[-1]) if ann_years_sorted else (start_year)
+    fy1 = latest_ann_yr + 1
+    y2 = str(fy1)[2:]
+
+    def subtract_pd(pd_hi: dict, pd_lo: dict) -> dict:
+        hi_rev, lo_rev = safe_float(pd_hi.get("total_rev")), safe_float(pd_lo.get("total_rev"))
+        hi_op, lo_op = safe_float(pd_hi.get("total_op")), safe_float(pd_lo.get("total_op"))
+        out_segs = []
+        for cname in canonical_segs:
+            sh, sl = find_seg(pd_hi, cname), find_seg(pd_lo, cname)
+            rh, rl = (safe_float(sh.get("rev")) if sh else None), (safe_float(sl.get("rev")) if sl else None)
+            oh, ol = (safe_float(sh.get("op")) if sh else None), (safe_float(sl.get("op")) if sl else None)
+            out_segs.append({
+                "name": cname,
+                "rev": round(rh - rl, 2) if (rh is not None and rl is not None) else None,
+                "op": round(oh - ol, 2) if (oh is not None and ol is not None) else None,
+                "sub_segments": [],
+            })
+        return {
+            "total_rev": round(hi_rev - lo_rev, 2) if (hi_rev is not None and lo_rev is not None) else None,
+            "total_op": round(hi_op - lo_op, 2) if (hi_op is not None and lo_op is not None) else None,
+            "segments": out_segs,
+        }
+
+    if f"{y2}.2Q" not in merged_q_solo and f"{fy1}.2Q누적" in merged_ytd and f"{y2}.1Q" in merged_q_solo:
+        merged_q_solo[f"{y2}.2Q"] = subtract_pd(merged_ytd[f"{fy1}.2Q누적"], merged_q_solo[f"{y2}.1Q"])
+    if f"{y2}.3Q" not in merged_q_solo and f"{fy1}.3Q누적" in merged_ytd and f"{fy1}.2Q누적" in merged_ytd:
+        merged_q_solo[f"{y2}.3Q"] = subtract_pd(merged_ytd[f"{fy1}.3Q누적"], merged_ytd[f"{fy1}.2Q누적"])
+
+    # 최종 periods 조합: 연간(오름차순) + 최신 FY1 누적(1개만)
+    fy1_ytds = sorted([k for k in merged_ytd if k.startswith(f"{fy1}.")])
+    latest_ytd_key = fy1_ytds[-1] if fy1_ytds else (f"{fy1}.1Q누적" if f"{y2}.1Q" in merged_q_solo else None)
+    all_periods = list(ann_years_sorted)
+    period_buckets: dict[str, dict] = dict(merged_annual)
+    if latest_ytd_key:
+        if latest_ytd_key in merged_ytd:
+            all_periods.append(latest_ytd_key)
+            period_buckets[latest_ytd_key] = merged_ytd[latest_ytd_key]
+        elif f"{y2}.1Q" in merged_q_solo:
+            all_periods.append(f"{fy1}.1Q")
+            period_buckets[f"{fy1}.1Q"] = merged_q_solo[f"{y2}.1Q"]
+
+    # 전사 매출/OP 시계열 조립 (DB_Financials_5Y 확정값 우선 교차보정)
+    tot_rev_arr, tot_op_arr = [], []
+    for pk in all_periods:
+        anc = anchor_map.get(pk, {})
+        pd = period_buckets[pk]
+        r_v = anc.get("revenue") if anc.get("revenue") is not None else safe_float(pd.get("total_rev"))
+        o_v = anc.get("op") if anc.get("op") is not None else safe_float(pd.get("total_op"))
+        tot_rev_arr.append(round(r_v, 2) if r_v is not None else None)
+        tot_op_arr.append(round(o_v, 2) if o_v is not None else None)
+
+    # 대분류 및 하위 사업부 시계열 조립
+    segments_out = []
+    for cname in canonical_segs:
+        desc_obj = seg_desc_map.get(cname) or next(
+            (v for k, v in seg_desc_map.items() if _norm_key(k) == _norm_key(cname)), {}
+        )
+        rev_arr, op_arr = [], []
+        sub_names_order: list[str] = []
+        sub_by_period: list[dict[str, dict]] = []
+
+        for pk in all_periods:
+            s_obj = find_seg(period_buckets[pk], cname)
+            rev_arr.append(round(safe_float(s_obj.get("rev")), 2) if (s_obj and safe_float(s_obj.get("rev")) is not None) else None)
+            op_arr.append(round(safe_float(s_obj.get("op")), 2) if (s_obj and safe_float(s_obj.get("op")) is not None) else None)
+            s_map = {}
+            for sub in (s_obj.get("sub_segments") if s_obj else []) or []:
+                sn = str(sub.get("name", "")).strip()
+                if sn:
+                    if sn not in sub_names_order and len(sub_names_order) < 3:
+                        sub_names_order.append(sn)
+                    s_map[_norm_key(sn)] = sub
+            sub_by_period.append(s_map)
+
+        sub_out = []
+        sub_desc_map = desc_obj.get("sub_bullets") or {}
+        for sn in sub_names_order:
+            snk = _norm_key(sn)
+            s_revs, s_ops = [], []
+            for p_map in sub_by_period:
+                so = p_map.get(snk)
+                s_revs.append(round(safe_float(so.get("rev")), 2) if (so and safe_float(so.get("rev")) is not None) else None)
+                s_ops.append(round(safe_float(so.get("op")), 2) if (so and safe_float(so.get("op")) is not None) else None)
+            s_buls = sub_desc_map.get(sn) or next((v for k, v in sub_desc_map.items() if _norm_key(k) == snk), [])
+            sub_out.append({
+                "name": sn,
+                "revenue": s_revs,
+                "op": s_ops,
+                "bullets": [str(x).strip() for x in (s_buls or []) if str(x).strip()][:3],
+            })
+
+        segments_out.append({
+            "name": cname,
+            "revenue": rev_arr,
+            "op": op_arr,
+            "bullets": [str(x).strip() for x in (desc_obj.get("bullets") or []) if str(x).strip()][:4],
+            "sub_segments": sub_out,
+        })
+
+    # quarterly_segments 딕셔너리 변환
+    q_seg_out = {}
+    for qk, pd in merged_q_solo.items():
+        anc = anchor_map.get(qk, {})
+        smap = {}
+        for cname in canonical_segs:
+            so = find_seg(pd, cname)
+            if so:
+                smap[cname] = {"rev": safe_float(so.get("rev")), "op": safe_float(so.get("op"))}
+        q_seg_out[qk] = {
+            "total_rev": anc.get("revenue") if anc.get("revenue") is not None else safe_float(pd.get("total_rev")),
+            "total_op": anc.get("op") if anc.get("op") is not None else safe_float(pd.get("total_op")),
+            "segments": smap,
+        }
+
+    return {
+        "unit": unit_target,
+        "business_summary": business_summary or f"1. 동사의 사업구조는 {', '.join(canonical_segs)} 부문으로 구성된다.",
+        "periods": all_periods,
+        "total": {"revenue": tot_rev_arr, "op": tot_op_arr},
+        "segments": segments_out,
+        "quarterly_segments": q_seg_out,
+        "notes": " / ".join(dict.fromkeys(n for n in notes_list if n))[:300],
+    }
 
 
 def extract_segment_drivers_with_gemini(
@@ -819,12 +1250,12 @@ def extract_segment_drivers_with_gemini(
 def merge_driver_insights(norm_data: dict, drv_json: dict) -> None:
     by_name = {}
     for item in drv_json.get("segments", []) or []:
-        k = re.sub(r"\s+", "", str(item.get("name", ""))).lower()
+        k = _norm_key(item.get("name", ""))
         if k:
             by_name[k] = item
 
     for seg in norm_data.get("segments", []) or []:
-        k = re.sub(r"\s+", "", str(seg.get("name", ""))).lower()
+        k = _norm_key(seg.get("name", ""))
         matched = by_name.get(k)
         if not matched:
             for mk, mv in by_name.items():
@@ -848,7 +1279,6 @@ def merge_driver_insights(norm_data: dict, drv_json: dict) -> None:
 
 
 def reconcile_unit_scale(data: dict, annual_anchor: list[dict]) -> float:
-    """Gemini가 10배/100배 단위를 착오한 경우 DB_Financials_5Y 확정 매출과 비교해 10^k 자동 보정."""
     if not annual_anchor:
         return 1.0
     anchor_map = {str(r["period"]): r["revenue"] for r in annual_anchor if r.get("revenue") and r["revenue"] > 0}
@@ -900,10 +1330,9 @@ def scale_all_numbers(data: dict, factor: float) -> None:
 
 
 def dedupe_cross_segment_subs(segs: list[dict]) -> None:
-    """독립 대분류(예: SDC)가 타 사업부(예: DS) 하위에 중복 종속되는 현상 차단."""
     top_profiles = []
     for idx, s in enumerate(segs):
-        nm = re.sub(r"[\s\(\)\[\]\-\_·]", "", str(s.get("name", ""))).lower()
+        nm = _norm_key(s.get("name", ""))
         vals = [v for v in s.get("revenue", []) if v is not None]
         top_profiles.append((idx, nm, vals[-1] if vals else None))
 
@@ -912,7 +1341,7 @@ def dedupe_cross_segment_subs(segs: list[dict]) -> None:
         par_vals = [v for v in seg.get("revenue", []) if v is not None]
         par_last = par_vals[-1] if par_vals else None
         for sub in (seg.get("sub_segments") or [])[:3]:
-            sub_nm = re.sub(r"[\s\(\)\[\]\-\_·]", "", str(sub.get("name", ""))).lower()
+            sub_nm = _norm_key(sub.get("name", ""))
             sub_vals = [v for v in sub.get("revenue", []) if v is not None]
             sub_last = sub_vals[-1] if sub_vals else None
             if not sub_vals:
@@ -946,7 +1375,7 @@ def normalize_and_validate(data: dict, fin_hist: dict, currency: str, start_year
     raw_periods = [str(p).strip() for p in data.get("periods", [])]
     raw_n = len(raw_periods)
     if raw_n == 0:
-        raise RuntimeError("Gemini returned empty periods.")
+        raise RuntimeError("No periods extracted.")
 
     keep_idx = [
         i for i, p in enumerate(raw_periods)
@@ -982,9 +1411,7 @@ def normalize_and_validate(data: dict, fin_hist: dict, currency: str, start_year
         m = re.search(r"(\d{2,4})[\.\-_]?Q?([1-4])Q?", str(qk).upper())
         if not m:
             continue
-        y2 = m.group(1)[-2:]
-        qn = m.group(2)
-        norm_qk = f"{y2}.{qn}Q"
+        norm_qk = f"{m.group(1)[-2:]}.{m.group(2)}Q"
         smap = {}
         for sk, sv in (qv.get("segments") or {}).items():
             if isinstance(sv, dict):
@@ -1012,7 +1439,7 @@ def normalize_and_validate(data: dict, fin_hist: dict, currency: str, start_year
         scale_all_numbers(data, 1.0 / 1000.0)
         data["unit"] = "$B"
 
-    # 2.5) 단일 연도 10배 자릿수 오타 보정 (예: Harman 2021년 94.2조 vs 타 연도 14~16조)
+    # 2.5) 단일 연도 10배 자릿수 오타 보정 (예: Harman 2021년 94.2조 -> 9.42조)
     def fix_isolated_10x(arr: list):
         valid_pts = [(idx, v) for idx, v in enumerate(arr) if v is not None and v > 0]
         if len(valid_pts) < 3:
@@ -1040,7 +1467,7 @@ def normalize_and_validate(data: dict, fin_hist: dict, currency: str, start_year
     # 3) 타 사업부 중복 종속 제거
     dedupe_cross_segment_subs(segs)
 
-    # 4) OPM & 매출 비중 계산
+    # 4) OPM & 매출 비중 계산 + 교차검증(부문 OP 합 vs 전사 OP / 인접 연도 중복 복사 감지)
     tot["opm"] = [
         round((o / r) * 100.0, 1) if (r and r > 0 and o is not None) else None
         for r, o in zip(tot["revenue"], tot["op"])
@@ -1048,6 +1475,11 @@ def normalize_and_validate(data: dict, fin_hist: dict, currency: str, start_year
     seg_sums = [
         sum(s["revenue"][i] for s in segs if s["revenue"][i] is not None)
         if any(s["revenue"][i] is not None for s in segs) else None
+        for i in range(n)
+    ]
+    seg_op_sums = [
+        sum(s["op"][i] for s in segs if s["op"][i] is not None)
+        if any(s["op"][i] is not None for s in segs) else None
         for i in range(n)
     ]
     denoms = [
@@ -1069,14 +1501,38 @@ def normalize_and_validate(data: dict, fin_hist: dict, currency: str, start_year
                 for v, d in zip(sub["revenue"], denoms)
             ]
 
-    status = "검증 통과"
+    warnings_list = []
     if seg_sums[-1] is not None and tot["revenue"][-1] and tot["revenue"][-1] > 0:
-        diff_pct = abs(seg_sums[-1] - tot["revenue"][-1]) / tot["revenue"][-1] * 100.0
-        status = (
-            f"⚠️ 검수 권장 (부문합 vs 전사 괴리 {diff_pct:.1f}% — 내부거래 제거/단위 확인)"
-            if diff_pct > 15.0
-            else f"정합성 통과 (부문합 vs 전사 차이 {diff_pct:.1f}%)"
+        rev_diff = abs(seg_sums[-1] - tot["revenue"][-1]) / tot["revenue"][-1] * 100.0
+        if rev_diff > 18.0:
+            warnings_list.append(f"매출 괴리 {rev_diff:.1f}%")
+    if seg_op_sums[-1] is not None and tot["op"][-1] and abs(tot["op"][-1]) > 0.1:
+        op_diff = abs(seg_op_sums[-1] - tot["op"][-1]) / abs(tot["op"][-1]) * 100.0
+        if op_diff > 15.0:
+            warnings_list.append(f"OP 합계 괴리 {op_diff:.1f}%")
+    # 인접 연도 중복 복사 감지
+    for i in range(1, n):
+        if re.fullmatch(r"20\d{2}", periods[i]) and re.fullmatch(r"20\d{2}", periods[i - 1]):
+            same_cnt = sum(
+                1 for s in segs
+                if s["revenue"][i] is not None and s["revenue"][i] == s["revenue"][i - 1]
+            )
+            if len(segs) >= 2 and same_cnt == len(segs):
+                warnings_list.append(f"{periods[i-1]}/{periods[i]} 동일 복사 의심")
+
+    if warnings_list:
+        status = f"⚠️ 검수 권장 ({', '.join(warnings_list)})"
+    else:
+        rev_diff = (
+            abs(seg_sums[-1] - tot["revenue"][-1]) / tot["revenue"][-1] * 100.0
+            if (seg_sums[-1] is not None and tot["revenue"][-1]) else 0.0
         )
+        op_diff = (
+            abs(seg_op_sums[-1] - tot["op"][-1]) / abs(tot["op"][-1]) * 100.0
+            if (seg_op_sums[-1] is not None and tot["op"][-1]) else 0.0
+        )
+        status = f"정합성 통과 (매출차이 {rev_diff:.1f}% · OP차이 {op_diff:.1f}%)"
+
     return data, status
 
 
@@ -2850,7 +3306,7 @@ def main() -> None:
         elif stg == args.stage:
             targets.append(p)
 
-    print(f"[INFO] Hybrid Segment+Forecast sync targets={len(targets)} | StartYear={args.start_year} | Models={gemini_models[:4]}")
+    print(f"[INFO] Hybrid Segment+Forecast (Map-Reduce) targets={len(targets)} | StartYear={args.start_year} | Models={gemini_models[:4]}")
     if not targets:
         print(f"[ERROR] No matching company found (ticker='{target_ticker}', stage='{args.stage}')")
         sys.exit(1)
@@ -2875,15 +3331,15 @@ def main() -> None:
         try:
             print(f"[RUN] {name} ({market}:{ticker}) | Filing_ID={filing_id} | BM={bm_type or 'N/A'}")
             if market == "KR":
-                num_text, drv_text, source_label = collect_kr_filing_context(filing_id, start_year=args.start_year)
+                filings, drv_text, source_label = collect_kr_filings(filing_id, start_year=args.start_year)
                 naver_cons = fetch_naver_consensus(ticker)
             else:
-                num_text, drv_text, source_label = collect_us_filing_context(filing_id, start_year=args.start_year)
+                filings, drv_text, source_label = collect_us_filings(filing_id, start_year=args.start_year)
                 naver_cons = None
 
             fin_hist = fetch_company_financials_history(fin_db_id, pid, currency, start_year=args.start_year)
-            raw_json = extract_segments_with_gemini(
-                name, market, currency, num_text, fin_hist, gemini_models, start_year=args.start_year
+            raw_json = extract_segments_map_reduce(
+                name, market, currency, filings, fin_hist, gemini_models, start_year=args.start_year
             )
             norm_data, val_status = normalize_and_validate(raw_json, fin_hist, currency, start_year=args.start_year)
 
